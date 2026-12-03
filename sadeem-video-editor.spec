@@ -1,5 +1,5 @@
 Name:           sadeem-video-editor
-Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
 Release:        1
 Summary:        Sadeem Video Editor — Native GTK4 + Libadwaita Non-Linear Video Editor
 License:        GPL-3.0-or-later
@@ -47,5 +47,8 @@ install -m 0644 usr/share/sadeem-video-editor/*.py %{buildroot}%{_datadir}/sadee
 %{_datadir}/sadeem-video-editor/
 
 %changelog
+* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
+- Wave 4 fixes: daemon stderr drain, crop/blur bounds clamping, external audio output mapping/amix/atrim, VAAPI encoder guard, seek cooldown, overwrite reload, safe temp overlay paths, and headless test guard
+
 * Sun Nov 29 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.0-1
 - Initial standalone RPM release (v1.0.0) split from Sadeem OS

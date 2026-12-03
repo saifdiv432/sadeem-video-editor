@@ -253,6 +253,8 @@ class VideoEditorView(Gtk.Box):
         self.pending_text = ""
         self._context_text_entry = None
         self._cancel_export_handler_id = None
+        self._active_export_cancel = None
+        self._closed = False
         self.swatch_buttons = []
 
         # Crop box: [x, y, w, h] in video pixels
@@ -270,6 +272,7 @@ class VideoEditorView(Gtk.Box):
         self.media_file = None
         self.ext_media_file = None
         self.poll_timer_id = None
+        self._last_seek_monotonic = 0.0
         self.has_unsaved_changes = False
 
         # Zoom & Drag state
@@ -1329,18 +1332,21 @@ class VideoEditorView(Gtk.Box):
             cur_sec = max(0.0, ts_us / 1_000_000.0)
             self.current_time = cur_sec
 
-            # Smart playback: skip over deleted segments
-            nxt = self.model.next_playable_time(cur_sec)
-            if nxt is None:
-                self.media_file.pause()
-                if self.ext_media_file:
-                    try:
-                        self.ext_media_file.pause()
-                    except Exception:
-                        pass
-                self.seek_to(0.0)
-            elif abs(nxt - cur_sec) > 0.15:
-                self.seek_to(nxt)
+            in_seek_cooldown = (time.monotonic() - getattr(self, "_last_seek_monotonic", 0.0)) < 0.28
+
+            # Smart playback: skip over deleted segments (guarded by seek cooldown to avoid async seek loops)
+            if not in_seek_cooldown:
+                nxt = self.model.next_playable_time(cur_sec)
+                if nxt is None:
+                    self.media_file.pause()
+                    if self.ext_media_file:
+                        try:
+                            self.ext_media_file.pause()
+                        except Exception:
+                            pass
+                    self.seek_to(0.0)
+                elif abs(nxt - cur_sec) > 0.15:
+                    self.seek_to(nxt)
 
             # Audio volume & mute sync
             ea = getattr(self.model, "external_audio", None)
@@ -1358,9 +1364,10 @@ class VideoEditorView(Gtk.Box):
                         self.ext_media_file.play()
                     elif not self.is_playing and self.ext_media_file.get_playing():
                         self.ext_media_file.pause()
-                    ext_ts = self.ext_media_file.get_timestamp() / 1_000_000.0
-                    if abs(ext_ts - cur_sec) > 0.25:
-                        self.ext_media_file.seek(int(cur_sec * 1_000_000))
+                    if not in_seek_cooldown:
+                        ext_ts = self.ext_media_file.get_timestamp() / 1_000_000.0
+                        if abs(ext_ts - cur_sec) > 0.25:
+                            self.ext_media_file.seek(int(cur_sec * 1_000_000))
                 except Exception:
                     pass
 
@@ -1396,6 +1403,7 @@ class VideoEditorView(Gtk.Box):
     def seek_to(self, time_sec):
         t_clamped = max(0.0, min(self.duration_sec, float(time_sec)))
         self.current_time = t_clamped
+        self._last_seek_monotonic = time.monotonic()
         if self.media_file:
             try:
                 self.media_file.seek(int(t_clamped * 1_000_000))
@@ -2717,12 +2725,18 @@ class VideoEditorView(Gtk.Box):
             )
             mode = getattr(self, "_crop_drag_mode", "new")
 
+            max_w = max(2, int(round(vid_w)))
+            max_h = max(2, int(round(vid_h)))
+            min_dim_w = min(10, max_w)
+            min_dim_h = min(10, max_h)
+
             if mode == "move":
                 dx_vid = offset_x / scale
                 dy_vid = offset_y / scale
-                new_cx = max(0, min(int(vid_w) - orig_cw, int(round(orig_cx + dx_vid))))
-                new_cy = max(0, min(int(vid_h) - orig_ch, int(round(orig_cy + dy_vid))))
-                self.crop_box = [new_cx, new_cy, orig_cw, orig_ch]
+                new_cw = max(min_dim_w, min(int(orig_cw), max_w))
+                new_ch = max(min_dim_h, min(int(orig_ch), max_h))
+                new_cx = max(0, min(max_w - new_cw, int(round(orig_cx + dx_vid))))
+                new_cy = max(0, min(max_h - new_ch, int(round(orig_cy + dy_vid))))
             elif mode in ("tl", "tr", "bl", "br"):
                 p_vx = max(0.0, min(vid_w, (cur_x - vx) / scale))
                 p_vy = max(0.0, min(vid_h, (cur_y - vy) / scale))
@@ -2742,22 +2756,21 @@ class VideoEditorView(Gtk.Box):
                 elif mode == "br":
                     bx2 = max(bx1 + 10.0, p_vx)
                     by2 = max(by1 + 10.0, p_vy)
-                self.crop_box = [
-                    int(round(bx1)),
-                    int(round(by1)),
-                    int(round(bx2 - bx1)),
-                    int(round(by2 - by1)),
-                ]
+                new_cx = max(0, min(max_w - min_dim_w, int(round(bx1))))
+                new_cy = max(0, min(max_h - min_dim_h, int(round(by1))))
+                new_cw = max(min_dim_w, min(max_w - new_cx, int(round(bx2 - bx1))))
+                new_ch = max(min_dim_h, min(max_h - new_cy, int(round(by2 - by1))))
             else:  # mode == "new"
                 v_start_x = max(0.0, min(vid_w, (self._canvas_drag_start_x - vx) / scale))
                 v_start_y = max(0.0, min(vid_h, (self._canvas_drag_start_y - vy) / scale))
                 v_cur_x = max(0.0, min(vid_w, (cur_x - vx) / scale))
                 v_cur_y = max(0.0, min(vid_h, (cur_y - vy) / scale))
-                new_cx = int(round(min(v_start_x, v_cur_x)))
-                new_cy = int(round(min(v_start_y, v_cur_y)))
-                new_cw = max(10, int(round(abs(v_cur_x - v_start_x))))
-                new_ch = max(10, int(round(abs(v_cur_y - v_start_y))))
-                self.crop_box = [new_cx, new_cy, new_cw, new_ch]
+                new_cw = max(min_dim_w, min(max_w, int(round(abs(v_cur_x - v_start_x)))))
+                new_ch = max(min_dim_h, min(max_h, int(round(abs(v_cur_y - v_start_y)))))
+                new_cx = max(0, min(max_w - new_cw, int(round(min(v_start_x, v_cur_x)))))
+                new_cy = max(0, min(max_h - new_ch, int(round(min(v_start_y, v_cur_y)))))
+
+            self.crop_box = [new_cx, new_cy, new_cw, new_ch]
             self.overlay_canvas.queue_draw()
 
     def _on_canvas_drag_end(self, _gesture, _offset_x, _offset_y):
@@ -3312,12 +3325,14 @@ class VideoEditorView(Gtk.Box):
             self._cancel_export_handler_id = None
 
         cancel_event = threading.Event()
+        self._active_export_cancel = cancel_event
         self._cancel_export_handler_id = self.btn_cancel_export.connect("clicked", lambda _b: cancel_event.set())
 
         # Prepare Overlay items and Temporal Blur items
         blur_items = []
         overlay_items = []
         temp_pngs = []
+        ov_tmp_dir = tempfile.mkdtemp(prefix="sadeem_ov_")
 
         # 1. Separate blur items and visual markup items
         for ov in self.model.overlays:
@@ -3343,8 +3358,9 @@ class VideoEditorView(Gtk.Box):
                         "blur_strength": ov.get("blur_strength", 50),
                     })
             else:
-                # Render transparent PNG for this visual overlay
-                png_path = os.path.join(tempfile.gettempdir(), f"sadeem_ov_{ov['id']}_{int(time.time())}.png")
+                # Render transparent PNG into private temp directory using mkstemp
+                fd, png_path = tempfile.mkstemp(prefix=f"ov_{ov['id']}_", suffix=".png", dir=ov_tmp_dir)
+                os.close(fd)
                 img = markup_renderer.render_markup_to_pil([ov], self.video_w, self.video_h, skip_blur=True)
                 img.save(png_path, format="PNG")
                 temp_pngs.append(png_path)
@@ -3361,40 +3377,50 @@ class VideoEditorView(Gtk.Box):
 
         def _progress(fraction, _time_sec):
             def _update_fraction():
+                if getattr(self, "_closed", False):
+                    return GLib.SOURCE_REMOVE
                 self.progress_bar.set_fraction(fraction)
                 return GLib.SOURCE_REMOVE
 
             GLib.idle_add(_update_fraction)
 
         def _worker():
-            success, err = video_editor_engine.export_video(
-                input_path=self.video_path,
-                output_path=out_path,
-                kept_segments=kept_segs,
-                mute_all=self.is_video_muted,
-                mute_ranges=mute_ranges,
-                original_volume=self.video_volume,
-                audio_fade=self.audio_fade,
-                external_audio=self.model.external_audio,
-                external_audio_clips=self.model.external_audio_clips,
-                crop_box=self.crop_box,
-                overlay_items=overlay_items,
-                blur_items=blur_items,
-                export_resolution=export_resolution,
-                export_format=export_format,
-                progress_callback=_progress,
-                cancel_event=cancel_event,
-            )
-
-            # Clean temporary PNGs
-            for p in temp_pngs:
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+            success = False
+            err = None
+            try:
+                success, err = video_editor_engine.export_video(
+                    input_path=self.video_path,
+                    output_path=out_path,
+                    kept_segments=kept_segs,
+                    mute_all=self.is_video_muted,
+                    mute_ranges=mute_ranges,
+                    original_volume=self.video_volume,
+                    audio_fade=self.audio_fade,
+                    external_audio=self.model.external_audio,
+                    external_audio_clips=self.model.external_audio_clips,
+                    crop_box=self.crop_box,
+                    overlay_items=overlay_items,
+                    blur_items=blur_items,
+                    export_resolution=export_resolution,
+                    export_format=export_format,
+                    progress_callback=_progress,
+                    cancel_event=cancel_event,
+                )
+            finally:
+                if getattr(self, "_active_export_cancel", None) is cancel_event:
+                    self._active_export_cancel = None
+                for p in temp_pngs:
+                    if os.path.isfile(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                if ov_tmp_dir and os.path.isdir(ov_tmp_dir):
+                    shutil.rmtree(ov_tmp_dir, ignore_errors=True)
 
             def _done():
+                if getattr(self, "_closed", False):
+                    return GLib.SOURCE_REMOVE
                 if hasattr(self, "_cancel_export_handler_id") and self._cancel_export_handler_id:
                     try:
                         self.btn_cancel_export.disconnect(self._cancel_export_handler_id)
@@ -3481,6 +3507,13 @@ class VideoEditorView(Gtk.Box):
             self._close_view()
 
     def _close_view(self, trigger_callback=True):
+        self._closed = True
+        try:
+            if getattr(self, "_active_export_cancel", None) is not None:
+                self._active_export_cancel.set()
+        except Exception:
+            pass
+
         try:
             self._stop_poll_timer()
         except Exception:

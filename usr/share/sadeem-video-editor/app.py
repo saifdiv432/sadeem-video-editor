@@ -505,7 +505,7 @@ class VideoEditorWindow(Adw.ApplicationWindow):
         self.root_stack.set_visible_child_name("editor")
 
     def _on_video_saved(self, new_path):
-        if new_path and os.path.isfile(new_path) and new_path != self.current_path:
+        if new_path and os.path.isfile(new_path):
             self.open_video(new_path)
 
     def _on_editor_closed(self):

@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 from PIL import Image
 
@@ -60,7 +61,9 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, PangoCairo
 import cairo
 
-Adw.init()
+_HAS_DISPLAY = bool(Gtk.init_check() and Gdk.Display.get_default() is not None)
+if _HAS_DISPLAY:
+    Adw.init()
 
 import app as editor_app
 import i18n
@@ -591,6 +594,10 @@ class TestVideoEditorAppAndUI(unittest.TestCase):
     def tearDownClass(cls):
         if os.path.isdir(cls.test_dir):
             shutil.rmtree(cls.test_dir)
+
+    def setUp(self):
+        if not _HAS_DISPLAY:
+            self.skipTest("No display available for GTK4/Adwaita UI tests")
 
     def test_no_subclassing_of_adw_toolbarview(self):
         self.assertTrue(issubclass(video_editor_ui.VideoEditorView, Gtk.Box))
@@ -1524,6 +1531,214 @@ class TestSystemIntegration(unittest.TestCase):
         self.assertTrue(os.path.isfile(lic_path))
         with open(lic_path, "r", encoding="utf-8") as fp:
             self.assertIn("Version 3, 29 June 2007", fp.read())
+
+
+class TestWave4VideoEditorFixes(unittest.TestCase):
+    """Verifies Wave 4 fixes: stderr drain, crop/blur bounds, ext audio mapping/amix/atrim, VAAPI fallback, temp paths, reload & seek cooldown."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.test_dir = tempfile.mkdtemp(prefix="sadeem_w4_ved_")
+        cls.vid_4s = os.path.join(cls.test_dir, "src4s.mp4")
+        cls.aud_ext = os.path.join(cls.test_dir, "ext.wav")
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                "-t", "4.0",
+                "-c:v", "libx264", "-c:a", "aac",
+                cls.vid_4s,
+            ],
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100",
+                "-t", "3.0",
+                cls.aud_ext,
+            ],
+            capture_output=True,
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        if os.path.isdir(cls.test_dir):
+            shutil.rmtree(cls.test_dir)
+
+    def test_stderr_drain_thread_keeps_last_100_lines_without_deadlock(self):
+        out_path = os.path.join(self.test_dir, "drain_fail.mp4")
+        stderr_lines = [f"ffmpeg log line {i}\n" for i in range(150)]
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if "-filter_complex" not in cmd:
+                return real_popen(cmd, **kwargs)
+            p = mock.Mock()
+            p.stdout = iter(["out_time_us=100000\n"])
+            p.stderr = iter(stderr_lines)
+            p.returncode = 1
+            p.wait.return_value = 1
+            return p
+
+        with mock.patch.object(video_editor_engine.subprocess, "Popen", side_effect=fake_popen):
+            ok, err = video_editor_engine.export_video(
+                input_path=self.vid_4s,
+                output_path=out_path,
+                kept_segments=[(0.0, 2.0)],
+                crop_box=(0, 0, 160, 120),
+            )
+
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+        lines = err.splitlines()
+        self.assertEqual(len(lines), 100)
+        self.assertEqual(lines[0], "ffmpeg log line 50")
+        self.assertEqual(lines[-1], "ffmpeg log line 149")
+
+    def test_crop_and_blur_clamped_to_video_dimensions(self):
+        # 1. TimelineModel.resize_overlay must enforce video_w / video_h bounds
+        m = timeline_model.TimelineModel(duration=4.0)
+        ov_id = m.add_overlay("blur", start=0.0, end=2.0, x1=20.0, y1=20.0, x2=100.0, y2=100.0)
+        orig = copy.deepcopy(m.get_overlay_by_id(ov_id))
+        m.resize_overlay(ov_id, "br", 500.0, 500.0, orig, video_w=320, video_h=240)
+        ov = m.get_overlay_by_id(ov_id)
+        self.assertLessEqual(ov["x2"], 320.0)
+        self.assertLessEqual(ov["y2"], 240.0)
+        m.resize_overlay(ov_id, "tl", -500.0, -500.0, orig, video_w=320, video_h=240)
+        ov = m.get_overlay_by_id(ov_id)
+        self.assertGreaterEqual(ov["x1"], 0.0)
+        self.assertGreaterEqual(ov["y1"], 0.0)
+
+        # 2. clamp_box_to_video & real FFmpeg export with overflowing crop_box and blur_items
+        self.assertEqual(video_editor_engine.clamp_box_to_video(315, 230, 80, 80, 320, 240), (314, 230, 6, 10))
+        out_crop = os.path.join(self.test_dir, "clamped_crop.mp4")
+        ok, err = video_editor_engine.export_video(
+            input_path=self.vid_4s,
+            output_path=out_crop,
+            kept_segments=[(0.0, 1.5)],
+            crop_box=(200, 150, 500, 500),
+            blur_items=[{"out_s": 0.0, "out_e": 1.0, "x": 250, "y": 180, "w": 200, "h": 200}],
+        )
+        self.assertTrue(ok, f"Clamped crop/blur export failed: {err}")
+        meta = video_utils.get_video_metadata(out_crop)
+        self.assertEqual(meta["width"], 120)
+        self.assertEqual(meta["height"], 90)
+
+    def test_external_audio_output_time_mapping_amix_longest_and_atrim_cap(self):
+        # Source segments: [0..1] deleted, [1..3] kept at 2.0x -> output dur = 1.0s
+        segs = [(1.0, 3.0, 2.0)]
+        self.assertAlmostEqual(video_editor_engine.map_source_time_to_output(0.5, segs), 0.0, places=3)
+        self.assertAlmostEqual(video_editor_engine.map_source_time_to_output(2.0, segs), 0.5, places=3)
+
+        # Verify FFmpeg command generated with mapped adelay, duration=longest, and atrim cap
+        seen_cmds = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if "-filter_complex" not in cmd:
+                return real_popen(cmd, **kwargs)
+            seen_cmds.append(list(cmd))
+            p = mock.Mock()
+            p.stdout = iter([])
+            p.stderr = iter([])
+            p.returncode = 0
+            p.wait.return_value = 0
+            # Write dummy output file for tmp_out check
+            with open(cmd[-1], "wb") as fp:
+                fp.write(b"MP4")
+            return p
+
+        out_mock = os.path.join(self.test_dir, "mapped_audio_cmd.mp4")
+        with mock.patch.object(video_editor_engine.subprocess, "Popen", side_effect=fake_popen):
+            ok, err = video_editor_engine.export_video(
+                input_path=self.vid_4s,
+                output_path=out_mock,
+                kept_segments=[(1.0, 4.0, 2.0)],  # target_duration = 1.5s
+                external_audio_clips=[
+                    {"path": self.aud_ext, "timeline_start": 1.0, "duration": 0.4, "volume": 1.0, "replace_original": True},
+                    {"path": self.aud_ext, "timeline_start": 2.0, "duration": 2.5, "volume": 0.9, "replace_original": True},
+                ],
+            )
+        self.assertTrue(ok, f"Mocked external audio command failed: {err}")
+        fc = seen_cmds[0][seen_cmds[0].index("-filter_complex") + 1]
+        self.assertIn("adelay=0:all=1", fc)
+        self.assertIn("adelay=500:all=1", fc)
+        self.assertIn("amix=inputs=2:duration=longest", fc)
+        self.assertIn("atrim=duration=1.500", fc)
+
+        # Real FFmpeg export with replace_original=True & clip longer than video must not freeze/extend duration
+        out_real = os.path.join(self.test_dir, "repl_capped.mp4")
+        ok, err = video_editor_engine.export_video(
+            input_path=self.vid_4s,
+            output_path=out_real,
+            kept_segments=[(1.0, 3.0, 1.0)],  # 2.0s output
+            external_audio_clips=[
+                {"path": self.aud_ext, "timeline_start": 2.0, "duration": 3.0, "volume": 1.0, "replace_original": True},
+            ],
+        )
+        self.assertTrue(ok, f"Real capped replace export failed: {err}")
+        meta = video_utils.get_video_metadata(out_real)
+        self.assertLessEqual(meta["duration"], 2.15)
+
+    def test_vaapi_fallback_and_safe_temp_paths_and_ui_guards(self):
+        # 1. _detect_h264_encoder falls back to software encoder when VAAPI device/pipeline unavailable
+        orig_enc = video_editor_engine._DETECTED_ENCODER
+        orig_dev = video_editor_engine._DETECTED_VAAPI_DEVICE
+        try:
+            video_editor_engine._DETECTED_ENCODER = None
+            video_editor_engine._DETECTED_VAAPI_DEVICE = None
+            with mock.patch.object(
+                video_editor_engine.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=" V..... h264_vaapi\n V..... mpeg4\n"),
+            ), mock.patch.object(video_editor_engine, "_find_vaapi_device", return_value=None):
+                enc = video_editor_engine._detect_h264_encoder()
+                self.assertEqual(enc, "mpeg4")
+        finally:
+            video_editor_engine._DETECTED_ENCODER = orig_enc
+            video_editor_engine._DETECTED_VAAPI_DEVICE = orig_dev
+
+        # 2. No predictable /tmp/sadeem_ov_... string; uses mkdtemp + mkstemp
+        with open(os.path.join(EDITOR_DIR, "video_editor_ui.py"), "r", encoding="utf-8") as fp:
+            ui_src = fp.read()
+        self.assertIn("tempfile.mkdtemp(prefix=\"sadeem_ov_\")", ui_src)
+        self.assertIn("tempfile.mkstemp(", ui_src)
+
+        if not _HAS_DISPLAY:
+            self.skipTest("No display available for GTK4/Adwaita UI checks")
+
+        # 3. _on_video_saved reloads even when overwriting same path
+        win = editor_app.VideoEditorWindow(None)
+        try:
+            win.current_path = os.path.realpath(self.vid_4s)
+            with mock.patch.object(win, "open_video") as mock_open:
+                win._on_video_saved(self.vid_4s)
+                mock_open.assert_called_once_with(self.vid_4s)
+        finally:
+            win.destroy()
+
+        # 4. _on_poll_tick respects seek_to cooldown
+        view = video_editor_ui.VideoEditorView(video_path=self.vid_4s)
+        try:
+            view.duration_sec = 4.0
+            view.model.split_at(1.0)
+            view.model.delete_segment(view.model.segments[0]["id"])
+            view.is_playing = True
+            fake_mf = mock.Mock()
+            fake_mf.get_timestamp.return_value = 200_000  # 0.2s (deleted segment)
+            view.media_file = fake_mf
+            view.seek_to(0.2)
+            fake_mf.seek.reset_mock()
+            # Within cooldown window, _on_poll_tick must NOT call seek() again
+            view._on_poll_tick()
+            fake_mf.seek.assert_not_called()
+        finally:
+            view._close_view(trigger_callback=False)
 
 
 if __name__ == "__main__":

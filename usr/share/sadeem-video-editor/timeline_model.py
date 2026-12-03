@@ -651,18 +651,28 @@ class TimelineModel:
         dy = float(dy)
         h_str = str(handle).lower()
         tool = ov.get("tool", "")
+        has_bounds = video_w is not None and video_h is not None and float(video_w) > 0 and float(video_h) > 0
+        vw = float(video_w) if has_bounds else None
+        vh = float(video_h) if has_bounds else None
 
         if tool == "arrow":
             if h_str in ("p1", "start", "nw", "sw"):
-                ov["x1"] = base.get("x1", 0) + dx
-                ov["y1"] = base.get("y1", 0) + dy
-                ov["x2"] = base.get("x2", 0)
-                ov["y2"] = base.get("y2", 0)
+                nx1 = base.get("x1", 0) + dx
+                ny1 = base.get("y1", 0) + dy
+                nx2 = base.get("x2", 0)
+                ny2 = base.get("y2", 0)
             else:
-                ov["x1"] = base.get("x1", 0)
-                ov["y1"] = base.get("y1", 0)
-                ov["x2"] = base.get("x2", 0) + dx
-                ov["y2"] = base.get("y2", 0) + dy
+                nx1 = base.get("x1", 0)
+                ny1 = base.get("y1", 0)
+                nx2 = base.get("x2", 0) + dx
+                ny2 = base.get("y2", 0) + dy
+            if has_bounds:
+                nx1 = max(0.0, min(vw, nx1))
+                ny1 = max(0.0, min(vh, ny1))
+                nx2 = max(0.0, min(vw, nx2))
+                ny2 = max(0.0, min(vh, ny2))
+            ov["x1"], ov["y1"] = nx1, ny1
+            ov["x2"], ov["y2"] = nx2, ny2
             return True
 
         if tool == "freehand" and "points" in base and base["points"]:
@@ -685,6 +695,12 @@ class TimelineModel:
                 new_min_y = min(old_max_y - 4.0, old_min_y + dy)
             if "b" in h_str or "s" in h_str:
                 new_max_y = max(old_min_y + 4.0, old_max_y + dy)
+
+            if has_bounds:
+                new_min_x = max(0.0, min(vw - 4.0, new_min_x))
+                new_max_x = max(new_min_x + 4.0, min(vw, new_max_x))
+                new_min_y = max(0.0, min(vh - 4.0, new_min_y))
+                new_max_y = max(new_min_y + 4.0, min(vh, new_max_y))
 
             new_w = max(4.0, new_max_x - new_min_x)
             new_h = max(4.0, new_max_y - new_min_y)
@@ -713,6 +729,12 @@ class TimelineModel:
                 min_y = min(max_y - 5.0, min_y + dy)
             if "b" in h_str or "s" in h_str:
                 max_y = max(min_y + 5.0, max_y + dy)
+
+            if has_bounds:
+                min_x = max(0.0, min(vw - 5.0, min_x))
+                max_x = max(min_x + 5.0, min(vw, max_x))
+                min_y = max(0.0, min(vh - 5.0, min_y))
+                max_y = max(min_y + 5.0, min(vh, max_y))
 
             ov["x1"] = min_x
             ov["y1"] = min_y

@@ -12,20 +12,52 @@ Features:
 - Real-time progress monitoring via `-progress pipe:1`, clean cancellation, and atomic file replacement.
 """
 
+import collections
+import glob
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 _FFMPEG_BIN = shutil.which("ffmpeg")
 _FFPROBE_BIN = shutil.which("ffprobe")
 _DETECTED_ENCODER = None
+_DETECTED_VAAPI_DEVICE = None
+
+
+def _find_vaapi_device():
+    """Return an existing DRM render node path if available, else None."""
+    if os.path.exists("/dev/dri/renderD128"):
+        return "/dev/dri/renderD128"
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    return nodes[0] if nodes else None
+
+
+def _vaapi_pipeline_supported(vaapi_dev):
+    """Verify full `-vaapi_device` + `format=nv12,hwupload` + `h264_vaapi` encode works."""
+    if not _FFMPEG_BIN or not vaapi_dev or not os.path.exists(vaapi_dev):
+        return False
+    cmd = [
+        _FFMPEG_BIN, "-y", "-hide_banner", "-v", "error",
+        "-vaapi_device", vaapi_dev,
+        "-f", "lavfi", "-i", "color=black:s=64x64:d=0.04",
+        "-vf", "format=nv12,hwupload",
+        "-c:v", "h264_vaapi",
+        "-frames:v", "1",
+        "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _detect_h264_encoder():
     """Detect the best available H.264 video encoder on the host."""
-    global _DETECTED_ENCODER
+    global _DETECTED_ENCODER, _DETECTED_VAAPI_DEVICE
     if _DETECTED_ENCODER is not None:
         return _DETECTED_ENCODER
 
@@ -47,6 +79,13 @@ def _detect_h264_encoder():
 
     for enc in ["libx264", "libopenh264", "h264_vaapi", "mpeg4"]:
         if enc in encoders:
+            if enc == "h264_vaapi":
+                vaapi_dev = _find_vaapi_device()
+                if vaapi_dev and _vaapi_pipeline_supported(vaapi_dev):
+                    _DETECTED_VAAPI_DEVICE = vaapi_dev
+                    _DETECTED_ENCODER = enc
+                    return enc
+                continue
             _DETECTED_ENCODER = enc
             return enc
 
@@ -73,6 +112,63 @@ def _has_audio_stream(path):
         return False
 
 
+def _get_video_dimensions(path):
+    """Retrieve (width, height) in pixels of the primary video stream via ffprobe."""
+    if not _FFPROBE_BIN or not os.path.isfile(path):
+        return 0, 0
+    cmd = [
+        _FFPROBE_BIN,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "csv=p=0:s=x",
+        path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            parts = res.stdout.strip().splitlines()[0].split("x")
+            if len(parts) == 2:
+                return int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+    return 0, 0
+
+
+def clamp_box_to_video(x, y, w, h, vid_w, vid_h, even=True):
+    """Clamp (x, y, w, h) within [0..vid_w, 0..vid_h] with >=2px size and optional even alignment."""
+    fx = max(0.0, float(x))
+    fy = max(0.0, float(y))
+    fw = max(2.0, float(w))
+    fh = max(2.0, float(h))
+
+    if even:
+        ix = int(fx // 2 * 2)
+        iy = int(fy // 2 * 2)
+        iw = max(2, int(fw // 2 * 2))
+        ih = max(2, int(fh // 2 * 2))
+    else:
+        ix = int(round(fx))
+        iy = int(round(fy))
+        iw = max(2, int(round(fw)))
+        ih = max(2, int(round(fh)))
+
+    if vid_w and vid_w >= 2:
+        max_w = max(2, (int(vid_w) // 2) * 2 if even else int(vid_w))
+        ix = max(0, min(ix, max_w - 2))
+        iw = max(2, min(iw, max_w - ix))
+        if even:
+            iw = max(2, (iw // 2) * 2)
+    if vid_h and vid_h >= 2:
+        max_h = max(2, (int(vid_h) // 2) * 2 if even else int(vid_h))
+        iy = max(0, min(iy, max_h - 2))
+        ih = max(2, min(ih, max_h - iy))
+        if even:
+            ih = max(2, (ih // 2) * 2)
+
+    return ix, iy, iw, ih
+
+
 def _get_duration(path):
     """Retrieve video duration in seconds via ffprobe."""
     if not _FFPROBE_BIN or not os.path.isfile(path):
@@ -91,6 +187,20 @@ def _get_duration(path):
     except Exception:
         pass
     return 0.0
+
+
+def map_source_time_to_output(src_t, effective_segments):
+    """Map a source-timeline timestamp to output video time across kept segments and speeds."""
+    t = float(src_t)
+    out_t = 0.0
+    for seg_s, seg_e, seg_sp in effective_segments:
+        sp = max(0.05, float(seg_sp))
+        if t <= seg_s:
+            return out_t
+        if t <= seg_e:
+            return out_t + (t - seg_s) / sp
+        out_t += (seg_e - seg_s) / sp
+    return out_t
 
 
 def _build_atempo_filter(speed):
@@ -163,6 +273,7 @@ def export_video(
         return False, f"Input video file not found: {input_path}"
 
     total_in_dur = _get_duration(input_path)
+    vid_w, vid_h = _get_video_dimensions(input_path)
 
     # 1. Resolve kept segments: (start, end, speed)
     effective_segments = []
@@ -262,6 +373,10 @@ def export_video(
     # CASE 2: FULL RE-ENCODE PIPELINE
     # -------------------------------------------------------------------------
     else:
+        encoder = None if is_gif else _detect_h264_encoder()
+        if encoder == "h264_vaapi" and _DETECTED_VAAPI_DEVICE:
+            cmd.extend(["-vaapi_device", _DETECTED_VAAPI_DEVICE])
+
         # Input 0: Main Video
         cmd.extend(["-i", input_path])
         input_count = 1
@@ -356,10 +471,11 @@ def export_video(
             for b_idx, b_item in enumerate(blur_items):
                 out_s = max(0.0, float(b_item.get("out_s", 0.0)))
                 out_e = min(target_duration, float(b_item.get("out_e", target_duration)))
-                bx = max(0, int(b_item.get("x", 0) // 2 * 2))
-                by = max(0, int(b_item.get("y", 0) // 2 * 2))
-                bw = max(2, int(b_item.get("w", 2) // 2 * 2))
-                bh = max(2, int(b_item.get("h", 2) // 2 * 2))
+                bx, by, bw, bh = clamp_box_to_video(
+                    b_item.get("x", 0), b_item.get("y", 0),
+                    b_item.get("w", 2), b_item.get("h", 2),
+                    vid_w, vid_h, even=True,
+                )
                 b_style = str(b_item.get("blur_style") or b_item.get("style", "pixelate")).lower()
                 strength = max(1, min(100, int(b_item.get("blur_strength") or b_item.get("strength", 50))))
                 nxt_v = f"vb_{b_idx}"
@@ -408,11 +524,10 @@ def export_video(
 
         # 6. Spatial Crop
         if has_crop:
-            cx, cy, cw, ch = crop_box
-            cw = max(2, int(cw // 2 * 2))
-            ch = max(2, int(ch // 2 * 2))
-            cx = max(0, int(cx // 2 * 2))
-            cy = max(0, int(cy // 2 * 2))
+            cx, cy, cw, ch = clamp_box_to_video(
+                crop_box[0], crop_box[1], crop_box[2], crop_box[3],
+                vid_w, vid_h, even=True,
+            )
             filter_parts.append(f"[{cur_v_label}]crop={cw}:{ch}:{cx}:{cy}[vcrop]")
             cur_v_label = "vcrop"
 
@@ -445,14 +560,21 @@ def export_video(
             if has_ext_audio and ext_audio_inputs:
                 for c_i, (in_idx, clip) in enumerate(ext_audio_inputs):
                     ea_trim_s = max(0.0, float(clip.get("source_start", clip.get("trim_start", 0.0))))
-                    ea_dur = min(target_duration, float(clip.get("duration", target_duration)))
-                    ea_tl_start = max(0.0, float(clip.get("timeline_start", 0.0)))
+                    ea_tl_start = map_source_time_to_output(
+                        max(0.0, float(clip.get("timeline_start", 0.0))),
+                        effective_segments,
+                    )
+                    avail_dur = max(0.0, target_duration - ea_tl_start)
+                    if avail_dur <= 0.01:
+                        continue
+                    ea_dur = min(avail_dur, max(0.01, float(clip.get("duration", target_duration))))
                     ea_vol = max(0.0, float(clip.get("volume", 1.0)))
-                    delay_ms = int(round(ea_tl_start * 1000.0))
+                    delay_ms = int(round(max(0.0, ea_tl_start) * 1000.0))
                     a_lbl = f"a_ext_{c_i}"
                     filter_parts.append(
                         f"[{in_idx}:a]atrim=start={ea_trim_s:.3f}:duration={ea_dur:.3f},"
-                        f"asetpts=PTS-STARTPTS,volume={ea_vol:.3f},adelay={delay_ms}|{delay_ms}[{a_lbl}]"
+                        f"asetpts=PTS-STARTPTS,volume={ea_vol:.3f},adelay={delay_ms}:all=1,"
+                        f"atrim=duration={target_duration:.3f}[{a_lbl}]"
                     )
                     ext_a_labels.append(a_lbl)
 
@@ -464,13 +586,14 @@ def export_video(
 
             if len(mix_inputs) > 1:
                 filter_parts.append(
-                    f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[amixed]"
+                    f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=longest:dropout_transition=0:normalize=0,"
+                    f"atrim=duration={target_duration:.3f}[amixed]"
                 )
                 final_a_label = "amixed"
             elif len(mix_inputs) == 1:
                 final_a_label = mix_inputs[0].strip("[]")
             else:
-                final_a_label = cur_a_label
+                final_a_label = cur_a_label if not replace_orig_audio else None
 
         # 9. GIF conversion or Final Mapping
         if is_gif:
@@ -480,6 +603,9 @@ def export_video(
                 f"[g1][gp]paletteuse=dither=bayer:bayer_scale=5[vgif]"
             )
             cur_v_label = "vgif"
+        elif encoder == "h264_vaapi":
+            filter_parts.append(f"[{cur_v_label}]format=nv12,hwupload[v_vaapi]")
+            cur_v_label = "v_vaapi"
 
         filter_complex_str = ";".join(filter_parts)
         cmd.extend(["-filter_complex", filter_complex_str])
@@ -493,7 +619,6 @@ def export_video(
         if is_gif:
             pass  # gif muxer
         else:
-            encoder = _detect_h264_encoder()
             if encoder == "libopenh264":
                 enc_args = ["-c:v", "libopenh264", "-b:v", "4M", "-pix_fmt", "yuv420p"]
             elif encoder == "h264_vaapi":
@@ -510,6 +635,8 @@ def export_video(
     cmd.extend(["-progress", "pipe:1", tmp_out])
 
     proc = None
+    stderr_lines = collections.deque(maxlen=100)
+    stderr_thread = None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -520,6 +647,17 @@ def export_video(
             universal_newlines=True,
         )
 
+        def _drain_stderr():
+            try:
+                if proc.stderr:
+                    for err_line in proc.stderr:
+                        stderr_lines.append(err_line.rstrip("\r\n"))
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
         out_time_re = re.compile(r"out_time_us=(\d+)")
 
         for line in proc.stdout:
@@ -529,6 +667,8 @@ def export_video(
                     proc.wait(timeout=2.0)
                 except Exception:
                     proc.kill()
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=0.5)
                 if os.path.isfile(tmp_out):
                     try:
                         os.remove(tmp_out)
@@ -545,6 +685,8 @@ def export_video(
                 progress_callback(fraction, time_sec)
 
         proc.wait()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1.0)
 
         if proc.stdout:
             try:
@@ -552,25 +694,20 @@ def export_video(
             except Exception:
                 pass
 
-        if proc.returncode != 0:
-            err = proc.stderr.read() if proc.stderr else "FFmpeg process failed"
-            if proc.stderr:
-                try:
-                    proc.stderr.close()
-                except Exception:
-                    pass
-            if os.path.isfile(tmp_out):
-                try:
-                    os.remove(tmp_out)
-                except OSError:
-                    pass
-            return False, err.strip()
-
         if proc.stderr:
             try:
                 proc.stderr.close()
             except Exception:
                 pass
+
+        if proc.returncode != 0:
+            err = "\n".join(stderr_lines).strip() or "FFmpeg process failed"
+            if os.path.isfile(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            return False, err
 
         if not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
             return False, "Generated output file is missing or empty"
