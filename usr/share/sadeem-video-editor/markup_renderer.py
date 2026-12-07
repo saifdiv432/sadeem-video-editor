@@ -40,9 +40,9 @@ _SURFACE_BUFFERS = {}
 
 def pil_to_cairo_surface(pil_img):
     """
-    Convert PIL RGBA image to a Cairo ImageSurface.
-    Safely stores bytearray in module-level dictionary to prevent garbage collection
-    and native heap memory corruption.
+    Convert PIL RGBA image to an owned Cairo ImageSurface.
+    Copies pixels directly into Cairo's own managed C buffer so memory is freed
+    automatically when the surface is garbage-collected.
     """
     if pil_img.mode != "RGBA":
         pil_img = pil_img.convert("RGBA")
@@ -50,10 +50,17 @@ def pil_to_cairo_surface(pil_img):
     # ARGB32 in Cairo on little-endian is BGRA in byte order
     r, g, b, a = pil_img.split()
     bgra = Image.merge("RGBA", (b, g, r, a))
-    data = bytearray(bgra.tobytes())
-    stride = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_ARGB32, w)
-    surf = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_ARGB32, w, h, stride)
-    _SURFACE_BUFFERS[id(surf)] = data
+    raw = bgra.tobytes()
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    stride = surf.get_stride()
+    dst = surf.get_data()
+    row_bytes = w * 4
+    if stride == row_bytes:
+        dst[:] = raw
+    else:
+        for y in range(h):
+            dst[y * stride : y * stride + row_bytes] = raw[y * row_bytes : (y + 1) * row_bytes]
+    surf.mark_dirty()
     return surf
 
 

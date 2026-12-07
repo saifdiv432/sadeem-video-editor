@@ -13,6 +13,7 @@ Provides:
 
 import os
 import sys
+from urllib.parse import unquote, urlparse
 
 import gi
 
@@ -247,6 +248,25 @@ SADEEM_VIDEO_CSS = """
 """
 
 
+def resolve_local_path(target):
+    """Convert a local file path or file:// URI into a decoded local filesystem path."""
+    if not target:
+        return ""
+    stripped = str(target).strip()
+    if stripped.lower().startswith("file://"):
+        try:
+            gpath = Gio.File.new_for_uri(stripped).get_path()
+            if gpath:
+                return gpath
+        except Exception:
+            pass
+        parsed = urlparse(stripped)
+        if parsed.netloc in ("", "localhost"):
+            return os.path.abspath(unquote(parsed.path or "/"))
+        return os.path.abspath(unquote(f"/{parsed.netloc}{parsed.path}"))
+    return stripped
+
+
 class VideoEditorWindow(Adw.ApplicationWindow):
     """Top-level application window hosting either the welcome screen or the editor."""
 
@@ -300,6 +320,21 @@ class VideoEditorWindow(Adw.ApplicationWindow):
         self.add_controller(ctrl)
 
     def _on_window_key_pressed(self, _ctrl, keyval, _keycode, state):
+        visible_dlg = self.get_visible_dialog() if hasattr(self, "get_visible_dialog") else None
+        if visible_dlg is not None:
+            return False
+
+        ctrl_pressed = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt_pressed = bool(state & Gdk.ModifierType.ALT_MASK)
+        shift_pressed = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        super_pressed = bool(state & Gdk.ModifierType.SUPER_MASK)
+        plain = not ctrl_pressed and not alt_pressed and not super_pressed
+
+        if ctrl_pressed and not alt_pressed and not super_pressed:
+            if keyval in (Gdk.KEY_q, Gdk.KEY_Q, Gdk.KEY_w, Gdk.KEY_W):
+                self.close()
+                return True
+
         if not self.video_editor_view:
             return False
 
@@ -310,12 +345,31 @@ class VideoEditorWindow(Adw.ApplicationWindow):
                 is_text_entry = True
             elif hasattr(Gtk, "Text") and isinstance(focus, Gtk.Text):
                 is_text_entry = True
+        if is_text_entry:
+            return False
 
-        ctrl_pressed = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        shift_pressed = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        in_interactive_ctrl = False
+        if focus:
+            if isinstance(focus, (Gtk.Scale, Gtk.Switch, Gtk.ListBox, Gtk.ListBoxRow)):
+                in_interactive_ctrl = True
+            elif focus.get_ancestor(Gtk.ListBox) is not None:
+                in_interactive_ctrl = True
+        if in_interactive_ctrl and keyval in (
+            Gdk.KEY_space,
+            Gdk.KEY_s,
+            Gdk.KEY_S,
+            Gdk.KEY_Left,
+            Gdk.KEY_Right,
+            Gdk.KEY_Delete,
+            Gdk.KEY_BackSpace,
+            Gdk.KEY_Escape,
+        ):
+            return False
+        if focus and isinstance(focus, Gtk.Button) and keyval in (Gdk.KEY_space, Gdk.KEY_Escape):
+            return False
 
         # Undo / Redo
-        if ctrl_pressed:
+        if ctrl_pressed and not alt_pressed and not super_pressed:
             if keyval in (Gdk.KEY_z, Gdk.KEY_Z):
                 if shift_pressed:
                     self.video_editor_view.redo()
@@ -326,28 +380,26 @@ class VideoEditorWindow(Adw.ApplicationWindow):
                 self.video_editor_view.redo()
                 return True
 
+        if not plain:
+            return False
+
         if keyval == Gdk.KEY_Escape:
             self.video_editor_view.set_active_tool("select")
             self.set_focus(None)
             return True
-
-        # When typing in text entry, do not intercept playback/editing shortcuts
-        if is_text_entry:
-            return False
-
         if keyval == Gdk.KEY_space:
             self.video_editor_view.toggle_play()
             return True
-        elif keyval in (Gdk.KEY_s, Gdk.KEY_S):
+        if keyval in (Gdk.KEY_s, Gdk.KEY_S):
             self.video_editor_view.split_current_segment()
             return True
-        elif keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
             self.video_editor_view.delete_selected_item()
             return True
-        elif keyval == Gdk.KEY_Left:
+        if keyval == Gdk.KEY_Left:
             self.video_editor_view.step_time(-1.0)
             return True
-        elif keyval == Gdk.KEY_Right:
+        if keyval == Gdk.KEY_Right:
             self.video_editor_view.step_time(1.0)
             return True
 
@@ -425,7 +477,9 @@ class VideoEditorWindow(Adw.ApplicationWindow):
         elif isinstance(value, Gio.File):
             path_to_open = value.get_path()
         elif isinstance(value, str):
-            path_to_open = value
+            path_to_open = resolve_local_path(value)
+        if path_to_open:
+            path_to_open = resolve_local_path(path_to_open)
 
         if path_to_open and os.path.isfile(path_to_open) and video_utils.is_video_file(path_to_open):
             self.open_video(path_to_open)
@@ -481,13 +535,31 @@ class VideoEditorWindow(Adw.ApplicationWindow):
             fc.connect("response", _on_response)
             fc.show()
 
-    def open_video(self, video_path):
+    def open_video(self, video_path, confirm_unsaved=True):
         """Transition into editor mode with the specified video file."""
+        video_path = resolve_local_path(video_path)
         if not video_path or not os.path.isfile(video_path):
             return
 
+        if (
+            confirm_unsaved
+            and self.video_editor_view
+            and getattr(self.video_editor_view, "has_unsaved_changes", False)
+        ):
+            def _confirm_switch():
+                self.open_video(video_path, confirm_unsaved=False)
+
+            self._present_alert(
+                heading=t("unsaved_title"),
+                body=t("unsaved_msg"),
+                on_confirm=_confirm_switch,
+                confirm_label=t("btn_discard"),
+                cancel_label=t("btn_stay"),
+            )
+            return
+
         if self.video_editor_view:
-            self.video_editor_view._close_view()
+            self.video_editor_view._close_view(trigger_callback=False)
             self.root_stack.remove(self.video_editor_view)
             self.video_editor_view = None
 
@@ -703,8 +775,11 @@ class SadeemVideoEditorApp(Adw.Application):
 
         target_file = None
         for a in args:
-            if not a.startswith("-") and os.path.isfile(a) and video_utils.is_video_file(a):
-                target_file = os.path.realpath(a)
+            if a.startswith("-"):
+                continue
+            resolved = resolve_local_path(a)
+            if resolved and os.path.isfile(resolved) and video_utils.is_video_file(resolved):
+                target_file = os.path.realpath(resolved)
                 break
 
         if target_file:

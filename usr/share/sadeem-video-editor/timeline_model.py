@@ -64,6 +64,20 @@ class TimelineModel:
         self.external_audio = None
         self.external_audio_clips = []
 
+    def reset_video_cuts(self):
+        """Reset only video segments to a single kept segment spanning full duration."""
+        self._next_id = 1
+        self.segments = [
+            {
+                "id": self._next_id,
+                "start": 0.0,
+                "end": self.duration,
+                "kept": True,
+                "speed": 1.0,
+            }
+        ]
+        self._next_id += 1
+
     def count(self):
         """Return total number of segments."""
         return len(self.segments)

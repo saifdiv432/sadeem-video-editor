@@ -293,6 +293,9 @@ class VideoEditorView(Gtk.Box):
         # Undo / Redo history
         self.history = []
         self.redo_stack = []
+        self._restoring_history = False
+        self._last_history_coalesce = None
+        self._last_history_coalesce_ts = 0.0
 
         # Build UI components
         self._build_ui()
@@ -908,6 +911,7 @@ class VideoEditorView(Gtk.Box):
                         active_ov["blur_strength"] = val
                     self.blur_strength = val
                     self.overlay_canvas.queue_draw()
+                    self._push_history(coalesce_key=f"blur:{active_ov['id'] if active_ov else 'default'}")
 
                 scale_str.connect("value-changed", _on_strength_changed)
                 row_str.append(scale_str)
@@ -934,6 +938,7 @@ class VideoEditorView(Gtk.Box):
                             active_ov.pop("_pill_bounds", None)
                             self.overlay_canvas.queue_draw()
                             self.timeline_area.queue_draw()
+                            self._push_history(coalesce_key=f"text:{active_ov['id']}")
 
                     entry_txt.connect("changed", _on_entry_changed)
 
@@ -996,6 +1001,7 @@ class VideoEditorView(Gtk.Box):
                         active_ov["font_size"] = val
                     self.markup_font_size = val
                     self.overlay_canvas.queue_draw()
+                    self._push_history(coalesce_key=f"fs:{active_ov['id'] if active_ov else 'default'}")
 
                 scale_fs.connect("value-changed", _on_fs_changed)
                 row_fs.append(scale_fs)
@@ -1027,6 +1033,7 @@ class VideoEditorView(Gtk.Box):
                         active_ov["width"] = val
                     self.markup_width = val
                     self.overlay_canvas.queue_draw()
+                    self._push_history(coalesce_key=f"th:{active_ov['id'] if active_ov else 'default'}")
 
                 scale_th.connect("value-changed", _on_th_changed)
                 row_th.append(scale_th)
@@ -1456,6 +1463,7 @@ class VideoEditorView(Gtk.Box):
                     self.selected_ext_audio_id = new_id
                     self._refresh_external_audio_ui()
                     self._sync_context_sidebar()
+                    self._update_timeline_height()
                     self.timeline_area.queue_draw()
                     self._push_history()
                 else:
@@ -1528,10 +1536,11 @@ class VideoEditorView(Gtk.Box):
             self.toggle_selected_segment()
 
     def reset_all_cuts(self):
-        self.model.reset(self.duration_sec)
+        self.model.reset_video_cuts()
         self.selected_segment_id = 1
         self.selected_type = "segment"
         self._sync_context_sidebar()
+        self._update_time_display()
         self.timeline_area.queue_draw()
         self._push_history()
 
@@ -2964,9 +2973,12 @@ class VideoEditorView(Gtk.Box):
     # AUDIO CONTROLS
     # -------------------------------------------------------------------------
     def _on_video_volume_changed(self, scale):
+        if getattr(self, "_restoring_history", False):
+            return
         self.video_volume = scale.get_value()
         if self.media_file:
             self.media_file.set_volume(self.video_volume)
+        self._push_history(coalesce_key="video_vol")
 
     def _toggle_video_mute(self):
         self.is_video_muted = not self.is_video_muted
@@ -2974,8 +2986,11 @@ class VideoEditorView(Gtk.Box):
         self.btn_vol_mute.set_icon_name(safe_icon([icon]))
         if self.media_file:
             self.media_file.set_muted(self.is_video_muted)
+        self._push_history()
 
     def _on_fade_toggled(self, sw, _pspec):
+        if getattr(self, "_restoring_history", False):
+            return
         self.audio_fade = sw.get_active()
         self._push_history()
 
@@ -3022,6 +3037,7 @@ class VideoEditorView(Gtk.Box):
     def _set_external_audio_file(self, audio_path):
         self.model.set_external_audio(audio_path, timeline_start=0.0, duration=self.duration_sec)
         self.selected_type = "ext_audio"
+        self.selected_ext_audio_id = self.model.external_audio["id"] if self.model.external_audio else None
         try:
             if self.ext_media_file:
                 self.ext_media_file.pause()
@@ -3038,10 +3054,13 @@ class VideoEditorView(Gtk.Box):
             pass
         self._refresh_external_audio_ui()
         self._sync_context_sidebar()
+        self._update_timeline_height()
         self.timeline_area.queue_draw()
         self._push_history()
 
     def _on_ext_volume_changed(self, scale):
+        if getattr(self, "_restoring_history", False):
+            return
         val = scale.get_value()
         if self.model.external_audio:
             self.model.external_audio["volume"] = val
@@ -3050,8 +3069,11 @@ class VideoEditorView(Gtk.Box):
                 self.ext_media_file.set_volume(val)
             except Exception:
                 pass
+        self._push_history(coalesce_key="ext_vol")
 
     def _on_replace_audio_toggled(self, chk):
+        if getattr(self, "_restoring_history", False):
+            return
         is_repl = chk.get_active()
         if self.model.external_audio:
             self.model.external_audio["replace_original"] = is_repl
@@ -3079,8 +3101,10 @@ class VideoEditorView(Gtk.Box):
             except Exception:
                 pass
         self.selected_type = None
+        self.selected_ext_audio_id = None
         self._refresh_external_audio_ui()
         self._sync_context_sidebar()
+        self._update_timeline_height()
         self.timeline_area.queue_draw()
         self._push_history()
 
@@ -3092,6 +3116,10 @@ class VideoEditorView(Gtk.Box):
             td, files = video_utils.extract_filmstrip_frames(
                 self.video_path, self.duration_sec, count=16, thumb_height=60
             )
+            if getattr(self, "_closed", False):
+                if td and os.path.isdir(td):
+                    shutil.rmtree(td, ignore_errors=True)
+                return
             surfs = []
             buffers = []
             for f in files:
@@ -3109,6 +3137,10 @@ class VideoEditorView(Gtk.Box):
                     pass
 
             def _done():
+                if getattr(self, "_closed", False):
+                    if td and os.path.isdir(td):
+                        shutil.rmtree(td, ignore_errors=True)
+                    return GLib.SOURCE_REMOVE
                 self._filmstrip_dir = td
                 self._filmstrip_files = files
                 self._filmstrip_buffers = buffers
@@ -3123,7 +3155,9 @@ class VideoEditorView(Gtk.Box):
     # -------------------------------------------------------------------------
     # HISTORY (UNDO / REDO)
     # -------------------------------------------------------------------------
-    def _push_history(self):
+    def _push_history(self, coalesce_key=None):
+        if getattr(self, "_restoring_history", False):
+            return
         state = {
             "model": self.model.get_state(),
             "selected_type": self.selected_type,
@@ -3138,7 +3172,18 @@ class VideoEditorView(Gtk.Box):
             "video_volume": self.video_volume,
             "is_video_muted": self.is_video_muted,
         }
-        self.history.append(state)
+        now = time.monotonic()
+        if (
+            coalesce_key
+            and getattr(self, "_last_history_coalesce", None) == coalesce_key
+            and len(self.history) > 1
+            and (now - getattr(self, "_last_history_coalesce_ts", 0.0)) < 0.8
+        ):
+            self.history[-1] = state
+        else:
+            self.history.append(state)
+        self._last_history_coalesce = coalesce_key
+        self._last_history_coalesce_ts = now
         self.redo_stack.clear()
         self.has_unsaved_changes = len(self.history) > 1
         self._sync_undo_redo_buttons()
@@ -3158,32 +3203,46 @@ class VideoEditorView(Gtk.Box):
         self._apply_history_state(st)
 
     def _apply_history_state(self, st):
-        self.model.restore_state(st["model"])
-        self.selected_type = st.get("selected_type")
-        self.selected_segment_id = st.get("selected_segment_id", 1)
-        self.selected_audio_segment_id = st.get("selected_audio_segment_id", 1)
-        self.selected_ext_audio_id = st.get("selected_ext_audio_id")
-        self.selected_overlay_id = st.get("selected_overlay_id")
-        self.selected_mute_id = st.get("selected_mute_id")
-        self.crop_box = copy.deepcopy(st.get("crop_box"))
-        self.crop_aspect_ratio = st.get("crop_aspect_ratio", "free")
-        self.audio_fade = st.get("audio_fade", False)
-        self.video_volume = st.get("video_volume", 1.0)
-        self.is_video_muted = st.get("is_video_muted", False)
+        self._restoring_history = True
+        self._last_history_coalesce = None
+        try:
+            self.model.restore_state(st["model"])
+            self.selected_type = st.get("selected_type")
+            self.selected_segment_id = st.get("selected_segment_id", 1)
+            self.selected_audio_segment_id = st.get("selected_audio_segment_id", 1)
+            self.selected_ext_audio_id = st.get("selected_ext_audio_id")
+            self.selected_overlay_id = st.get("selected_overlay_id")
+            self.selected_mute_id = st.get("selected_mute_id")
+            self.crop_box = copy.deepcopy(st.get("crop_box"))
+            self.crop_aspect_ratio = st.get("crop_aspect_ratio", "free")
+            self.audio_fade = st.get("audio_fade", False)
+            self.video_volume = st.get("video_volume", 1.0)
+            self.is_video_muted = st.get("is_video_muted", False)
 
-        if hasattr(self, "sw_fade"):
-            self.sw_fade.set_active(self.audio_fade)
-        if hasattr(self, "scale_video_vol"):
-            self.scale_video_vol.set_value(self.video_volume)
+            if hasattr(self, "sw_fade"):
+                self.sw_fade.set_active(self.audio_fade)
+            if hasattr(self, "scale_video_vol"):
+                self.scale_video_vol.set_value(self.video_volume)
+            if hasattr(self, "btn_vol_mute"):
+                icon = "audio-volume-muted-symbolic" if self.is_video_muted else "audio-volume-high-symbolic"
+                self.btn_vol_mute.set_icon_name(safe_icon([icon]))
+            if self.media_file:
+                try:
+                    self.media_file.set_volume(self.video_volume)
+                    self.media_file.set_muted(self.is_video_muted)
+                except Exception:
+                    pass
 
-        self._refresh_external_audio_ui()
-        self._sync_context_sidebar()
-        self._update_time_display()
-        self._update_timeline_height()
-        self.timeline_area.queue_draw()
-        self.overlay_canvas.queue_draw()
-        self.has_unsaved_changes = len(self.history) > 1
-        self._sync_undo_redo_buttons()
+            self._refresh_external_audio_ui()
+            self._sync_context_sidebar()
+            self._update_time_display()
+            self._update_timeline_height()
+            self.timeline_area.queue_draw()
+            self.overlay_canvas.queue_draw()
+            self.has_unsaved_changes = len(self.history) > 1
+            self._sync_undo_redo_buttons()
+        finally:
+            self._restoring_history = False
 
     def _sync_undo_redo_buttons(self):
         self.btn_undo.set_sensitive(len(self.history) > 1)
@@ -3392,7 +3451,8 @@ class VideoEditorView(Gtk.Box):
                     input_path=self.video_path,
                     output_path=out_path,
                     kept_segments=kept_segs,
-                    mute_all=self.is_video_muted,
+                    mute_all=False,
+                    mute_original=self.is_video_muted,
                     mute_ranges=mute_ranges,
                     original_volume=self.video_volume,
                     audio_fade=self.audio_fade,

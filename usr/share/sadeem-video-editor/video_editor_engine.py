@@ -225,6 +225,7 @@ def export_video(
     trim_end=None,
     kept_segments=None,
     mute_all=False,
+    mute_original=False,
     mute_ranges=None,
     original_volume=1.0,
     audio_fade=False,
@@ -311,7 +312,7 @@ def export_video(
     has_multi_overlays = bool(overlay_items and len(overlay_items) > 0)
     has_single_overlay = bool(overlay_png_path and os.path.isfile(overlay_png_path))
     has_overlay = has_multi_overlays or has_single_overlay
-    has_partial_mute = bool(mute_ranges and len(mute_ranges) > 0 and not mute_all and has_audio)
+    has_partial_mute = bool(mute_ranges and len(mute_ranges) > 0 and not mute_all and not mute_original and has_audio)
     
     # Check external audio (either list of clips or single dict)
     active_ext_clips = []
@@ -324,10 +325,24 @@ def export_video(
 
     has_ext_audio = bool(active_ext_clips)
     has_speed_change = any(abs(sp - 1.0) > 0.01 for _s, _e, sp in effective_segments)
-    has_volume_change = has_audio and abs(float(original_volume) - 1.0) > 0.01
+    has_volume_change = has_audio and not mute_original and not mute_all and abs(float(original_volume) - 1.0) > 0.01
     is_multi_segment = len(effective_segments) > 1
     is_gif = (export_format or "").lower() == "gif"
     needs_scale = export_resolution in ("1080p", "720p")
+    can_stream_copy = (
+        not is_multi_segment
+        and effective_segments[0][0] <= 0.05
+        and not has_speed_change
+        and not has_crop
+        and not has_blur
+        and not has_overlay
+        and not has_partial_mute
+        and not has_ext_audio
+        and not audio_fade
+        and not has_volume_change
+        and not is_gif
+        and not needs_scale
+    )
 
     # Temporary output for atomic write
     out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -341,29 +356,15 @@ def export_video(
 
     # -------------------------------------------------------------------------
     # CASE 1: STREAM COPY FAST PATH
-    # Single segment, 1.0x speed, no crop, no blur, no overlays, no audio edits, native res, mp4
+    # Single segment starting at ~0.0s, 1.0x speed, no crop/blur/overlays/audio edits
     # -------------------------------------------------------------------------
-    if (
-        not is_multi_segment
-        and not has_speed_change
-        and not has_crop
-        and not has_blur
-        and not has_overlay
-        and not has_partial_mute
-        and not has_ext_audio
-        and not audio_fade
-        and not has_volume_change
-        and not is_gif
-        and not needs_scale
-    ):
+    if can_stream_copy:
         s0, e0, _sp = effective_segments[0]
-        seg_dur = max(0.1, e0 - s0)
-        if s0 > 0:
-            cmd.extend(["-ss", f"{s0:.3f}"])
+        seg_dur = max(0.1, e0)
         cmd.extend(["-i", input_path])
         cmd.extend(["-t", f"{seg_dur:.3f}"])
         cmd.extend(["-c:v", "copy"])
-        if mute_all or not has_audio:
+        if mute_all or mute_original or not has_audio:
             cmd.append("-an")
         else:
             cmd.extend(["-c:a", "copy"])
@@ -418,7 +419,7 @@ def export_video(
 
         # 2. Audio Processing (Original track)
         replace_orig_audio = any(c.get("replace_original", False) for c in active_ext_clips)
-        include_orig_audio = has_audio and not mute_all and not replace_orig_audio and not is_gif
+        include_orig_audio = has_audio and not mute_all and not mute_original and not replace_orig_audio and not is_gif
 
         if include_orig_audio:
             af_filters = []
@@ -585,15 +586,30 @@ def export_video(
                 mix_inputs.append(f"[{a_lbl}]")
 
             if len(mix_inputs) > 1:
+                norm_inputs = []
+                for m_i, raw_ref in enumerate(mix_inputs):
+                    raw_name = raw_ref.strip("[]")
+                    norm_lbl = f"a_mix_norm_{m_i}"
+                    filter_parts.append(
+                        f"[{raw_name}]aresample=48000,aformat=channel_layouts=stereo[{norm_lbl}]"
+                    )
+                    norm_inputs.append(f"[{norm_lbl}]")
                 filter_parts.append(
-                    f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=longest:dropout_transition=0:normalize=0,"
+                    f"{''.join(norm_inputs)}amix=inputs={len(norm_inputs)}:duration=longest:dropout_transition=0:normalize=0,"
                     f"atrim=duration={target_duration:.3f}[amixed]"
                 )
                 final_a_label = "amixed"
             elif len(mix_inputs) == 1:
-                final_a_label = mix_inputs[0].strip("[]")
+                single_name = mix_inputs[0].strip("[]")
+                if ext_a_labels and not include_orig_audio:
+                    filter_parts.append(
+                        f"[{single_name}]aresample=48000,aformat=channel_layouts=stereo[amix_single]"
+                    )
+                    final_a_label = "amix_single"
+                else:
+                    final_a_label = single_name
             else:
-                final_a_label = cur_a_label if not replace_orig_audio else None
+                final_a_label = cur_a_label if (not replace_orig_audio and not mute_original) else None
 
         # 9. GIF conversion or Final Mapping
         if is_gif:

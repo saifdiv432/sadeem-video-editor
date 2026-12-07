@@ -1741,6 +1741,255 @@ class TestWave4VideoEditorFixes(unittest.TestCase):
             view._close_view(trigger_callback=False)
 
 
+class TestPhase1AuditVideoEditorFixes(unittest.TestCase):
+    """Regression tests for Phase 1 critical & core fixes in sadeem-video-editor."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.test_dir = tempfile.mkdtemp(prefix="sadeem_p1_ved_")
+        cls.vid_4s = os.path.join(cls.test_dir, "clip4s.mp4")
+        cls.aud_ext = os.path.join(cls.test_dir, "ext_mono.wav")
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                "-t", "4.0",
+                "-c:v", "libx264", "-c:a", "aac",
+                cls.vid_4s,
+            ],
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=22050:beep_factor=1",
+                "-ac", "1",
+                "-t", "2.5",
+                cls.aud_ext,
+            ],
+            capture_output=True,
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        if os.path.isdir(cls.test_dir):
+            shutil.rmtree(cls.test_dir)
+
+    def test_mute_original_preserves_external_audio_and_aresample_and_precise_trim(self):
+        # 1. mute_original=True with external audio must export audio (NOT -an)
+        out_muted_with_ext = os.path.join(self.test_dir, "muted_orig_with_ext.mp4")
+        ok, err = video_editor_engine.export_video(
+            input_path=self.vid_4s,
+            output_path=out_muted_with_ext,
+            kept_segments=[(0.0, 2.0, 1.0)],
+            mute_all=False,
+            mute_original=True,
+            external_audio={"path": self.aud_ext, "timeline_start": 0.0, "duration": 2.0, "volume": 1.0, "replace_original": False},
+        )
+        self.assertTrue(ok, f"mute_original + external_audio failed: {err}")
+        meta = video_utils.get_video_metadata(out_muted_with_ext)
+        self.assertTrue(meta["has_audio"])
+
+        # 2. mute_original=True with mix check + aresample=48000,aformat=channel_layouts=stereo before amix
+        seen_cmds = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if "-filter_complex" not in cmd:
+                return real_popen(cmd, **kwargs)
+            seen_cmds.append(list(cmd))
+            p = mock.Mock()
+            p.stdout = iter([])
+            p.stderr = iter([])
+            p.returncode = 0
+            p.wait.return_value = 0
+            with open(cmd[-1], "wb") as fp:
+                fp.write(b"MP4")
+            return p
+
+        with mock.patch.object(video_editor_engine.subprocess, "Popen", side_effect=fake_popen):
+            # Mid-video single-segment cut (start=1.0 > 0.05) must use accurate re-encode (-filter_complex), NOT -c:v copy
+            ok, err = video_editor_engine.export_video(
+                input_path=self.vid_4s,
+                output_path=os.path.join(self.test_dir, "mid_trim.mp4"),
+                kept_segments=[(1.0, 3.0, 1.0)],
+            )
+            self.assertTrue(ok, err)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn("-filter_complex", seen_cmds[0])
+            self.assertNotIn("copy", seen_cmds[0])
+
+            # Mix original + external audio checks aresample=48000,aformat=channel_layouts=stereo
+            seen_cmds.clear()
+            ok, err = video_editor_engine.export_video(
+                input_path=self.vid_4s,
+                output_path=os.path.join(self.test_dir, "mix_resamp.mp4"),
+                kept_segments=[(0.0, 2.0, 1.0)],
+                external_audio={"path": self.aud_ext, "timeline_start": 0.0, "duration": 2.0, "volume": 1.0, "replace_original": False},
+            )
+            self.assertTrue(ok, err)
+            fc = seen_cmds[0][seen_cmds[0].index("-filter_complex") + 1]
+            self.assertIn("aresample=48000,aformat=channel_layouts=stereo", fc)
+            self.assertIn("amix=inputs=2", fc)
+
+    def test_markup_renderer_zero_global_buffer_leak(self):
+        markup_renderer._SURFACE_BUFFERS.clear()
+        img = Image.new("RGBA", (64, 64), (10, 20, 30, 255))
+        surf = markup_renderer.pil_to_cairo_surface(img)
+        self.assertEqual(len(markup_renderer._SURFACE_BUFFERS), 0)
+        self.assertEqual(surf.get_width(), 64)
+        self.assertEqual(surf.get_height(), 64)
+
+    def test_ui_reset_cuts_undo_fade_volume_filmstrip_ext_height_keys_and_file_uri(self):
+        if not _HAS_DISPLAY:
+            self.skipTest("No display available for GTK4/Adwaita UI checks")
+
+        # 1. Timeline & Undo/Redo + Reset Cuts + Filmstrip closed cleanup + ext audio height
+        win = editor_app.VideoEditorWindow(None, self.vid_4s)
+        try:
+            view = win.video_editor_view
+            self.assertIsNotNone(view)
+            view.duration_sec = 4.0
+
+            # Add overlay, mute range, and split video
+            view.model.add_overlay("rect", start=0.2, end=1.5, x1=10, y1=10, x2=60, y2=60)
+            view.model.add_mute_range(0.5, 1.0)
+            view._set_external_audio_file(self.aud_ext)
+            view.model.split_at(2.0)
+            view._push_history()
+
+            # Reset cuts must ONLY reset video segments, preserving overlays, mute_ranges, and ext audio
+            view.reset_all_cuts()
+            self.assertEqual(view.model.count(), 1)
+            self.assertEqual(len(view.model.overlays), 1)
+            self.assertEqual(len(view.model.mute_ranges), 1)
+            self.assertEqual(len(view.model.external_audio_clips), 1)
+
+            # Audio fade Undo must NOT wipe redo_stack
+            view.undo_count_before = len(view.history)
+            view.sw_fade.set_active(True)
+            self.assertTrue(view.audio_fade)
+            view.undo()
+            self.assertFalse(view.audio_fade)
+            self.assertGreater(len(view.redo_stack), 0, "redo_stack must NOT be cleared on undo of audio_fade")
+            view.redo()
+            self.assertTrue(view.audio_fade)
+
+            # Volume mute records history & undo restores icon/state
+            view._toggle_video_mute()
+            self.assertTrue(view.is_video_muted)
+            view.undo()
+            self.assertFalse(view.is_video_muted)
+
+            # Volume slider records coalesced history & marks unsaved
+            view.has_unsaved_changes = False
+            view.scale_video_vol.set_value(0.5)
+            self.assertTrue(view.has_unsaved_changes)
+            view.undo()
+            self.assertAlmostEqual(view.video_volume, 1.0, places=2)
+
+            # Adding external audio updates timeline height to fit ext_audio track
+            tl_h_req = view.timeline_area.get_content_height()
+            self.assertGreaterEqual(tl_h_req, view._compute_timeline_layout()["total_height"])
+
+            # Closing view cleans up any late _generate_filmstrip dir
+            late_td = tempfile.mkdtemp(prefix="sadeem_late_fs_")
+            view._closed = True
+            with mock.patch.object(video_utils, "extract_filmstrip_frames", return_value=(late_td, [])), \
+                 mock.patch.object(video_editor_ui.threading, "Thread", side_effect=lambda target, daemon=True: mock.Mock(start=target)):
+                view._generate_filmstrip()
+            self.assertFalse(os.path.exists(late_td))
+            view._closed = False
+
+            # 2. Keyboard routing: visible dialog, text entry, Scale/Switch, Ctrl+S vs S, Ctrl+Q/W
+            view.set_active_tool("freehand")
+            calls = []
+            orig_toggle = view.toggle_play
+            orig_split = view.split_current_segment
+            orig_close = win.close
+            try:
+                view.toggle_play = lambda: calls.append("play")
+                view.split_current_segment = lambda: calls.append("split")
+                win.close = lambda: calls.append("close")
+
+                # Ctrl+S must NOT split segment
+                self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_s, 0, Gdk.ModifierType.CONTROL_MASK))
+                # Ctrl+Space must NOT toggle play
+                self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_space, 0, Gdk.ModifierType.CONTROL_MASK))
+                self.assertEqual(calls, [])
+
+                # Text entry must NOT have Escape stolen to reset tool
+                ent = Gtk.Entry()
+                orig_get_focus = win.get_focus
+                try:
+                    win.get_focus = lambda: ent
+                    self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+                    self.assertEqual(view.active_tool, "freehand")
+
+                    # Focused Gtk.Scale must NOT have Left/Space stolen
+                    win.get_focus = lambda: view.scale_video_vol
+                    self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_space, 0, Gdk.ModifierType(0)))
+                    self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_Left, 0, Gdk.ModifierType(0)))
+
+                    # Visible dialog blocks Escape and Space
+                    if hasattr(win, "get_visible_dialog"):
+                        orig_dlg = win.get_visible_dialog
+                        try:
+                            win.get_focus = lambda: None
+                            win.get_visible_dialog = lambda: object()
+                            self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+                            self.assertFalse(win._on_window_key_pressed(None, Gdk.KEY_space, 0, Gdk.ModifierType(0)))
+                        finally:
+                            win.get_visible_dialog = orig_dlg
+                finally:
+                    win.get_focus = orig_get_focus
+
+                # Ctrl+Q & Ctrl+W close window
+                self.assertTrue(win._on_window_key_pressed(None, Gdk.KEY_q, 0, Gdk.ModifierType.CONTROL_MASK))
+                self.assertTrue(win._on_window_key_pressed(None, Gdk.KEY_w, 0, Gdk.ModifierType.CONTROL_MASK))
+                self.assertEqual(calls, ["close", "close"])
+            finally:
+                view.toggle_play = orig_toggle
+                view.split_current_segment = orig_split
+                win.close = orig_close
+
+            # 3. Unsaved prompt before opening another video
+            view.has_unsaved_changes = True
+            alerts = []
+            orig_alert = win._present_alert
+            try:
+                win._present_alert = lambda **kw: alerts.append(kw)
+                win.open_video(self.vid_4s)
+                self.assertEqual(len(alerts), 1)
+                self.assertIs(win.video_editor_view, view)
+            finally:
+                win._present_alert = orig_alert
+        finally:
+            win.force_close_window()
+
+        # 4. file:// URI support in do_command_line
+        from urllib.parse import quote
+        app = editor_app.SadeemVideoEditorApp()
+        app.set_application_id("org.sadeem.VideoEditor.TestFileURI")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        try:
+            file_uri = "file://" + quote(self.vid_4s)
+            self.assertEqual(editor_app.resolve_local_path(file_uri), os.path.abspath(self.vid_4s))
+            res = app.do_command_line(MockCommandLine(["sadeem-video-editor", file_uri]))
+            self.assertEqual(res, 0)
+            wins = app.get_windows()
+            self.assertEqual(len(wins), 1)
+            self.assertEqual(wins[0].current_path, os.path.realpath(self.vid_4s))
+        finally:
+            for w in app.get_windows():
+                w.force_close_window()
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.flush()
