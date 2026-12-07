@@ -17,7 +17,7 @@ def detect_system_language():
             if prefix in ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"):
                 return prefix
     try:
-        loc = locale.getdefaultlocale()[0]
+        loc = locale.getlocale()[0]
         if loc:
             prefix = loc.split("_")[0].lower()
             if prefix in ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"):
@@ -145,7 +145,11 @@ STRINGS = {
         "btn_save_and_close": "حفظ التغييرات والإغلاق",
         "save_choice_title": "حفظ التغييرات",
         "save_choice_body": "هل تريد استبدال الفيديو الأصلي أم حفظ فيديو جديد بجانبه؟",
-        "btn_save_copy_beside": "حفظ فيديو جديد بجانبه"
+        "btn_save_copy_beside": "حفظ فيديو جديد بجانبه",
+        "filter_all_files": "جميع الملفات",
+        "confirm_overwrite_title": "تأكيد الاستبدال",
+        "confirm_overwrite_body": "الملف «{name}» موجود مسبقاً. هل تريد استبداله؟",
+        "btn_replace": "استبدال"
     },
     "en": {
         "btn_mute_audio": "Mute Audio Segment",
@@ -262,7 +266,11 @@ STRINGS = {
         "btn_save_and_close": "Save & Close",
         "save_choice_title": "Save Changes",
         "save_choice_body": "Do you want to overwrite the original video or save a new copy beside it?",
-        "btn_save_copy_beside": "Save New Copy Beside"
+        "btn_save_copy_beside": "Save New Copy Beside",
+        "filter_all_files": "All Files",
+        "confirm_overwrite_title": "Confirm Overwrite",
+        "confirm_overwrite_body": "A file named \"{name}\" already exists. Do you want to replace it?",
+        "btn_replace": "Replace"
     },
     "fr": {
         "btn_mute_audio": "Couper le son de ce segment",
@@ -379,7 +387,11 @@ STRINGS = {
         "btn_save_and_close": "Enregistrer et fermer",
         "save_choice_title": "Enregistrer les modifications",
         "save_choice_body": "Voulez-vous écraser la vidéo originale ou enregistrer une nouvelle copie à côté ?",
-        "btn_save_copy_beside": "Enregistrer une nouvelle copie à côté"
+        "btn_save_copy_beside": "Enregistrer une nouvelle copie à côté",
+        "filter_all_files": "Tous les fichiers",
+        "confirm_overwrite_title": "Confirmer le remplacement",
+        "confirm_overwrite_body": "Le fichier « {name} » existe déjà. Voulez-vous le remplacer ?",
+        "btn_replace": "Remplacer"
     },
     "es": {
         "btn_mute_audio": "Silenciar segmento de audio",
@@ -496,7 +508,11 @@ STRINGS = {
         "btn_save_and_close": "Guardar y cerrar",
         "save_choice_title": "Guardar cambios",
         "save_choice_body": "¿Desea sobrescribir el video original o guardar una nueva copia al lado?",
-        "btn_save_copy_beside": "Guardar nueva copia al lado"
+        "btn_save_copy_beside": "Guardar nueva copia al lado",
+        "filter_all_files": "Todos los archivos",
+        "confirm_overwrite_title": "Confirmar sobrescritura",
+        "confirm_overwrite_body": "Ya existe un archivo llamado «{name}». ¿Desea reemplazarlo?",
+        "btn_replace": "Reemplazar"
     },
     "de": {
         "btn_mute_audio": "Audiosegment stummschalten",
@@ -613,7 +629,11 @@ STRINGS = {
         "btn_save_and_close": "Speichern & Schließen",
         "save_choice_title": "Änderungen speichern",
         "save_choice_body": "Möchten Sie das Originalvideo überschreiben oder eine neue Kopie daneben speichern?",
-        "btn_save_copy_beside": "Neue Kopie daneben speichern"
+        "btn_save_copy_beside": "Neue Kopie daneben speichern",
+        "filter_all_files": "Alle Dateien",
+        "confirm_overwrite_title": "Überschreiben bestätigen",
+        "confirm_overwrite_body": "Eine Datei namens „{name}“ existiert bereits. Möchten Sie sie ersetzen?",
+        "btn_replace": "Ersetzen"
     },
     "tr": {
         "btn_mute_audio": "Ses Bölümünü Sessize Al",
@@ -730,7 +750,11 @@ STRINGS = {
         "btn_save_and_close": "Kaydet ve Kapat",
         "save_choice_title": "Değişiklikleri Kaydet",
         "save_choice_body": "Orijinal videonun üzerine mi yazmak istersiniz, yoksa yanına yeni bir kopya mı kaydetmek istersiniz?",
-        "btn_save_copy_beside": "Yanına Yeni Kopya Kaydet"
+        "btn_save_copy_beside": "Yanına Yeni Kopya Kaydet",
+        "filter_all_files": "Tüm Dosyalar",
+        "confirm_overwrite_title": "Üzerine Yazmayı Onayla",
+        "confirm_overwrite_body": "\"{name}\" adlı dosya zaten mevcut. Değiştirmek istiyor musunuz?",
+        "btn_replace": "Değiştir"
     },
     "ru": {
         "btn_mute_audio": "Заглушить аудиосегмент",
@@ -847,7 +871,11 @@ STRINGS = {
         "btn_save_and_close": "Сохранить и закрыть",
         "save_choice_title": "Сохранить изменения",
         "save_choice_body": "Перезаписать исходное видео или сохранить новую копию рядом с ним?",
-        "btn_save_copy_beside": "Сохранить копию рядом"
+        "btn_save_copy_beside": "Сохранить копию рядом",
+        "filter_all_files": "Все файлы",
+        "confirm_overwrite_title": "Подтвердить замену",
+        "confirm_overwrite_body": "Файл «{name}» уже существует. Заменить его?",
+        "btn_replace": "Заменить"
     },
     "pt": {
         "btn_mute_audio": "Silenciar segmento de áudio",
@@ -964,7 +992,11 @@ STRINGS = {
         "btn_save_and_close": "Salvar e fechar",
         "save_choice_title": "Salvar alterações",
         "save_choice_body": "Deseja substituir o vídeo original ou salvar uma nova cópia ao lado?",
-        "btn_save_copy_beside": "Salvar nova cópia ao lado"
+        "btn_save_copy_beside": "Salvar nova cópia ao lado",
+        "filter_all_files": "Todos os ficheiros",
+        "confirm_overwrite_title": "Confirmar substituição",
+        "confirm_overwrite_body": "O ficheiro \"{name}\" já existe. Deseja substituí-lo?",
+        "btn_replace": "Substituir"
     },
     "it": {
         "btn_mute_audio": "Silenzia segmento audio",
@@ -1081,7 +1113,11 @@ STRINGS = {
         "btn_save_and_close": "Salva e chiudi",
         "save_choice_title": "Salva modifiche",
         "save_choice_body": "Vuoi sovrascrivere il video originale o salvare una nuova copia accanto?",
-        "btn_save_copy_beside": "Salva nuova copia accanto"
+        "btn_save_copy_beside": "Salva nuova copia accanto",
+        "filter_all_files": "Tutti i file",
+        "confirm_overwrite_title": "Conferma sostituzione",
+        "confirm_overwrite_body": "Il file \"{name}\" esiste già. Vuoi sostituirlo?",
+        "btn_replace": "Sostituisci"
     },
     "zh": {
         "btn_mute_audio": "静音此音频片段",
@@ -1198,7 +1234,11 @@ STRINGS = {
         "btn_save_and_close": "保存并关闭",
         "save_choice_title": "保存更改",
         "save_choice_body": "您要覆盖原始视频还是在旁边保存新副本？",
-        "btn_save_copy_beside": "在旁边保存新副本"
+        "btn_save_copy_beside": "在旁边保存新副本",
+        "filter_all_files": "所有文件",
+        "confirm_overwrite_title": "确认覆盖",
+        "confirm_overwrite_body": "文件“{name}”已存在。是否要替换它？",
+        "btn_replace": "替换"
     }
 }
 

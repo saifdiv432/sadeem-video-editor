@@ -1990,6 +1990,179 @@ class TestPhase1AuditVideoEditorFixes(unittest.TestCase):
                 w.force_close_window()
 
 
+class TestPhase2AuditVideoEditorFixes(unittest.TestCase):
+    """Regression tests verifying all Phase 2 audit fixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_dir = tempfile.mkdtemp(prefix="sadeem_phase2_tests_")
+        cls.vid_4s = os.path.join(cls.tmp_dir, "sample_phase2.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=#336699:s=320x180:d=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            cls.vid_4s
+        ], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
+
+    def test_point_to_line_dist_and_diagonal_arrow_hit_test(self):
+        self.assertAlmostEqual(video_utils.point_to_line_dist(0.0, 0.0, 0.0, 0.0, 10.0, 10.0), 0.0, places=4)
+        self.assertAlmostEqual(video_utils.point_to_line_dist(5.0, 5.0, 0.0, 0.0, 10.0, 10.0), 0.0, places=4)
+        self.assertAlmostEqual(video_utils.point_to_line_dist(0.0, 10.0, 0.0, 0.0, 10.0, 10.0), math.sqrt(50.0), places=4)
+        self.assertAlmostEqual(video_utils.point_to_line_dist(5.0, 7.0, 5.0, 7.0, 5.0, 7.0), 0.0, places=4)
+
+        view = video_editor_ui.VideoEditorView(video_path=self.vid_4s)
+        try:
+            ov = {"tool": "arrow", "x1": 100.0, "y1": 100.0, "x2": 300.0, "y2": 300.0}
+            self.assertEqual(view._get_overlay_handle_at(ov, 100.0, 100.0), "p1")
+            self.assertEqual(view._get_overlay_handle_at(ov, 300.0, 300.0), "p2")
+            self.assertEqual(view._get_overlay_handle_at(ov, 200.0, 200.0), "inside")
+            self.assertIsNone(view._get_overlay_handle_at(ov, 100.0, 300.0))
+        finally:
+            view._close_view()
+
+    def test_video_canvas_unrealize_and_ext_audio_sync_and_overlay_grouping(self):
+        view = video_editor_ui.VideoEditorView(video_path=self.vid_4s)
+        ov_tmp = tempfile.mkdtemp(prefix="sadeem_p2_ov_")
+        try:
+            # 1. VideoCanvasWidget._pixelate_renderer unrealize cleanup
+            unrealized = []
+            class DummyRenderer:
+                def unrealize(self):
+                    unrealized.append(True)
+            view.overlay_canvas._pixelate_renderer = DummyRenderer()
+            view.overlay_canvas._on_unrealize(view.overlay_canvas)
+            self.assertEqual(unrealized, [True])
+            self.assertIsNone(view.overlay_canvas._pixelate_renderer)
+
+            # 2. timeline_scroll LTR direction & CSS :dir(rtl) border rule
+            self.assertEqual(view.timeline_scroll.get_direction(), Gtk.TextDirection.LTR)
+            self.assertIn(".sadeem-sidebar-shell:dir(rtl)", editor_app.SADEEM_VIDEO_CSS)
+
+            # 3. External audio clip segment preview offset & outside pause
+            view.duration_sec = 4.0
+            view.model.duration = 4.0
+            view.model.external_audio_clips = [
+                {
+                    "id": 1,
+                    "path": self.vid_4s,
+                    "name": "sample",
+                    "timeline_start": 1.0,
+                    "source_start": 5.0,
+                    "trim_start": 5.0,
+                    "duration": 2.0,
+                    "volume": 0.75,
+                    "replace_original": False,
+                }
+            ]
+            view.model.external_audio = view.model.external_audio_clips[0]
+
+            class DummyExtMedia:
+                def __init__(self):
+                    self.playing = True
+                    self.seeked = []
+                    self.paused = 0
+                    self.played = 0
+                    self.volumes = []
+                def get_playing(self):
+                    return self.playing
+                def pause(self):
+                    self.playing = False
+                    self.paused += 1
+                def play(self):
+                    self.playing = True
+                    self.played += 1
+                def seek(self, us):
+                    self.seeked.append(us)
+                def set_volume(self, v):
+                    self.volumes.append(v)
+                def get_timestamp(self):
+                    return 0
+
+            dummy_ext = DummyExtMedia()
+            view.ext_media_file = dummy_ext
+            view.is_playing = True
+
+            # Inside clip [1.0, 3.0) at cur_sec=1.5 -> source offset 5.0 + 0.5 = 5.5s
+            view.seek_to(1.5)
+            self.assertIn(5_500_000, dummy_ext.seeked)
+            self.assertEqual(dummy_ext.volumes[-1], 0.75)
+
+            # Outside clip at cur_sec=0.2 -> paused, not played
+            dummy_ext.seeked.clear()
+            view.seek_to(0.2)
+            self.assertEqual(dummy_ext.seeked, [])
+            self.assertGreaterEqual(dummy_ext.paused, 1)
+
+            # 4. Coalescing overlays with identical (start, end) into 1 PNG
+            view.video_w = 320
+            view.video_h = 180
+            view.model.add_overlay("rect", start=1.0, end=3.0, x1=10, y1=10, x2=80, y2=80)
+            view.model.add_overlay("arrow", start=1.0, end=3.0, x1=90, y1=20, x2=150, y2=90)
+            view.model.add_overlay("ellipse", start=2.0, end=3.5, x1=40, y1=40, x2=120, y2=120)
+            view.model.add_overlay("blur", start=1.0, end=3.0, x1=5, y1=5, x2=35, y2=35)
+
+            ov_items, blur_items, temp_pngs = view._prepare_export_overlays_and_blurs(ov_tmp)
+            self.assertEqual(len(ov_items), 2, "Identical (start, end) overlays must merge into 1 PNG")
+            self.assertEqual(len(temp_pngs), 2)
+            self.assertEqual(len(blur_items), 1)
+            for p in temp_pngs:
+                self.assertTrue(os.path.isfile(p))
+        finally:
+            shutil.rmtree(ov_tmp, ignore_errors=True)
+            view._close_view()
+
+    def test_sanitize_export_filename_and_formats_and_i18n_locale(self):
+        # 1. Sanitize path traversal & extensions in Save As
+        self.assertEqual(
+            video_editor_ui.sanitize_export_filename("../../etc/passwd", "demo_edited.mp4", ext=".mp4"),
+            "passwd.mp4",
+        )
+        self.assertEqual(
+            video_editor_ui.sanitize_export_filename("../../../..", "demo_edited.mp4", ext=".mp4"),
+            "demo_edited.mp4",
+        )
+        self.assertEqual(
+            video_editor_ui.sanitize_export_filename("dir/sub\\clip..final.mp4", "demo_edited.mp4", ext=".gif"),
+            "clipfinal.gif",
+        )
+
+        # 2. Expanded VIDEO_EXTS & .desktop MimeType
+        expected_exts = {
+            ".mp4", ".mkv", ".webm", ".mov", ".avi",
+            ".m4v", ".flv", ".ts", ".m2ts", ".3gp", ".ogv", ".wmv", ".mpeg",
+        }
+        self.assertTrue(expected_exts.issubset(video_utils.VIDEO_EXTS))
+        desktop_path = os.path.join(REPO_ROOT, "usr/share/applications/org.sadeem.VideoEditor.desktop")
+        with open(desktop_path, "r", encoding="utf-8") as fp:
+            desktop_txt = fp.read()
+        for mime in ("video/x-m4v", "video/x-flv", "video/mp2t", "video/3gpp", "video/ogg", "video/x-ms-wmv", "video/mpeg"):
+            self.assertIn(mime, desktop_txt)
+
+        # 3. detect_system_language() uses locale.getlocale() (Python 3.15 safe)
+        with open(os.path.join(REPO_ROOT, "usr/share/sadeem-video-editor/i18n.py"), "r", encoding="utf-8") as fp:
+            i18n_src = fp.read()
+        self.assertNotIn("getdefaultlocale", i18n_src)
+        self.assertIn("locale.getlocale()", i18n_src)
+
+        from unittest.mock import patch
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("i18n.locale.getlocale", return_value=("fr_FR", "UTF-8")):
+                self.assertEqual(i18n.detect_system_language(), "fr")
+            with patch("i18n.locale.getlocale", return_value=(None, None)):
+                self.assertEqual(i18n.detect_system_language(), "ar")
+
+        # 4. New Phase 2 i18n keys exist in all 10 locales
+        for loc in i18n.LOCALES:
+            for k in ("filter_all_files", "confirm_overwrite_title", "confirm_overwrite_body", "btn_replace"):
+                val = i18n.LOCALES[loc].get(k, "")
+                self.assertTrue(isinstance(val, str) and len(val.strip()) > 0, f"Missing {k} for {loc}")
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.flush()

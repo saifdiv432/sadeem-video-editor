@@ -66,6 +66,32 @@ def safe_icon(names, fallback="document-edit-symbolic"):
     return fallback
 
 
+def sanitize_export_filename(raw_name, fallback_name="output_edited.mp4", ext=".mp4"):
+    """Sanitize a user-entered export filename by stripping '/', '\\', and '..' traversal."""
+    clean_ext = ext if str(ext).startswith(".") else f".{ext}"
+    clean_ext = clean_ext.lower()
+
+    def _clean_part(text):
+        s = str(text or "").replace("\x00", "").strip().replace("\\", "/")
+        parts = [p for p in s.split("/") if p and p not in (".", "..")]
+        candidate = parts[-1] if parts else ""
+        while ".." in candidate:
+            candidate = candidate.replace("..", "")
+        return candidate.strip(" .")
+
+    name = _clean_part(raw_name)
+    if not name:
+        name = _clean_part(fallback_name) or f"output_edited{clean_ext}"
+
+    if not name.lower().endswith(clean_ext):
+        stem = os.path.splitext(name)[0].strip(" .")
+        if not stem:
+            fb = _clean_part(fallback_name) or "output_edited"
+            stem = os.path.splitext(fb)[0].strip(" .") or "output_edited"
+        name = f"{stem}{clean_ext}"
+    return name
+
+
 class VideoCanvasWidget(Gtk.Widget):
     """
     Hardware-accelerated preview canvas widget supporting real-time GPU blur,
@@ -83,6 +109,16 @@ class VideoCanvasWidget(Gtk.Widget):
         self._content_width = 0
         self._content_height = 0
         self._pixelate_renderer = None
+        self.connect("unrealize", self._on_unrealize)
+
+    def _on_unrealize(self, _widget):
+        """Release GSK CairoRenderer resources when the preview canvas is unrealized."""
+        if getattr(self, "_pixelate_renderer", None) is not None:
+            try:
+                self._pixelate_renderer.unrealize()
+            except Exception:
+                pass
+            self._pixelate_renderer = None
 
     def set_content_width(self, width):
         self._content_width = int(width)
@@ -602,6 +638,7 @@ class VideoEditorView(Gtk.Box):
         # 3. Multi-channel Timeline Scroll & DrawingArea
         self.timeline_scroll = Gtk.ScrolledWindow()
         self.timeline_scroll.add_css_class("timeline-scroller")
+        self.timeline_scroll.set_direction(Gtk.TextDirection.LTR)
         self.timeline_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.timeline_scroll.set_overlay_scrolling(False)
         self.timeline_scroll.set_min_content_height(156)
@@ -1330,6 +1367,58 @@ class VideoEditorView(Gtk.Box):
             except Exception:
                 pass
 
+    def _get_active_ext_audio_at(self, time_sec):
+        """Return (active_clip, target_source_sec) at timeline time_sec, or (None, None)."""
+        clips = getattr(self.model, "external_audio_clips", None)
+        if not clips:
+            ea = getattr(self.model, "external_audio", None)
+            clips = [ea] if ea else []
+        t = float(time_sec)
+        for clip in clips:
+            ts = float(clip.get("timeline_start", 0.0))
+            dur = max(0.0, float(clip.get("duration", 0.0)))
+            if ts <= t < (ts + dur):
+                src_offset = float(clip.get("source_start", clip.get("trim_start", 0.0)))
+                target_ext_sec = max(0.0, src_offset + (t - ts))
+                return clip, target_ext_sec
+        return None, None
+
+    def _sync_ext_audio_preview(self, time_sec, playing=None, force_seek=False, allow_seek=True):
+        """Sync external audio MediaFile state, volume, and offset to active clip at time_sec."""
+        if not self.ext_media_file:
+            return None
+        active_clip, target_ext_sec = self._get_active_ext_audio_at(time_sec)
+        want_playing = self.is_playing if playing is None else bool(playing)
+        try:
+            if active_clip is None or target_ext_sec is None:
+                if self.ext_media_file.get_playing():
+                    self.ext_media_file.pause()
+                return None
+
+            clip_path = active_clip.get("path")
+            cur_ext_path = getattr(self, "_ext_media_path", None)
+            if cur_ext_path and clip_path and clip_path != cur_ext_path and os.path.isfile(clip_path):
+                self.ext_media_file.pause()
+                self.ext_media_file = Gtk.MediaFile.new_for_filename(clip_path)
+                self._ext_media_path = clip_path
+                force_seek = True
+
+            self.ext_media_file.set_volume(float(active_clip.get("volume", 1.0)))
+            if force_seek:
+                self.ext_media_file.seek(int(target_ext_sec * 1_000_000))
+            elif allow_seek:
+                ext_ts = self.ext_media_file.get_timestamp() / 1_000_000.0
+                if abs(ext_ts - target_ext_sec) > 0.25:
+                    self.ext_media_file.seek(int(target_ext_sec * 1_000_000))
+
+            if want_playing and not self.ext_media_file.get_playing():
+                self.ext_media_file.play()
+            elif not want_playing and self.ext_media_file.get_playing():
+                self.ext_media_file.pause()
+        except Exception:
+            pass
+        return active_clip
+
     def _on_poll_tick(self):
         if not self.media_file:
             return GLib.SOURCE_CONTINUE
@@ -1355,28 +1444,26 @@ class VideoEditorView(Gtk.Box):
                 elif abs(nxt - cur_sec) > 0.15:
                     self.seek_to(nxt)
 
+            # Sync external audio playback against active clip range & offset
+            active_ext_clip = self._sync_ext_audio_preview(
+                cur_sec,
+                playing=self.is_playing,
+                force_seek=False,
+                allow_seek=(not in_seek_cooldown),
+            )
+
             # Audio volume & mute sync
-            ea = getattr(self.model, "external_audio", None)
-            repl = ea.get("replace_original", False) if ea else False
+            ea = active_ext_clip or (
+                getattr(self.model, "external_audio", None)
+                if not getattr(self.model, "external_audio_clips", None)
+                else None
+            )
+            repl = bool(ea.get("replace_original", False)) if ea else False
             if repl or self.model.is_time_muted(cur_sec):
                 self.media_file.set_muted(True)
             else:
                 self.media_file.set_muted(self.is_video_muted)
                 self.media_file.set_volume(self.video_volume)
-
-            # Sync external audio playback
-            if self.ext_media_file:
-                try:
-                    if self.is_playing and not self.ext_media_file.get_playing():
-                        self.ext_media_file.play()
-                    elif not self.is_playing and self.ext_media_file.get_playing():
-                        self.ext_media_file.pause()
-                    if not in_seek_cooldown:
-                        ext_ts = self.ext_media_file.get_timestamp() / 1_000_000.0
-                        if abs(ext_ts - cur_sec) > 0.25:
-                            self.ext_media_file.seek(int(cur_sec * 1_000_000))
-                except Exception:
-                    pass
 
             self._update_time_display()
             self.timeline_area.queue_draw()
@@ -1400,12 +1487,7 @@ class VideoEditorView(Gtk.Box):
             if nxt is not None and abs(nxt - self.current_time) > 0.05:
                 self.seek_to(nxt)
             self.media_file.play()
-            if self.ext_media_file:
-                try:
-                    self.ext_media_file.seek(int(self.current_time * 1_000_000))
-                    self.ext_media_file.play()
-                except Exception:
-                    pass
+            self._sync_ext_audio_preview(self.current_time, playing=True, force_seek=True)
 
     def seek_to(self, time_sec):
         t_clamped = max(0.0, min(self.duration_sec, float(time_sec)))
@@ -1416,11 +1498,7 @@ class VideoEditorView(Gtk.Box):
                 self.media_file.seek(int(t_clamped * 1_000_000))
             except Exception:
                 pass
-        if self.ext_media_file:
-            try:
-                self.ext_media_file.seek(int(t_clamped * 1_000_000))
-            except Exception:
-                pass
+        self._sync_ext_audio_preview(t_clamped, playing=self.is_playing, force_seek=True)
         self._update_time_display()
         self.timeline_area.queue_draw()
         self.overlay_canvas.queue_draw()
@@ -1712,7 +1790,6 @@ class VideoEditorView(Gtk.Box):
         total_w = self._get_ruler_total_width()
         dur = max(0.1, self.duration_sec)
         drag_t = ((cur_x + scroll_x) / total_w) * dur
-        self.seek_to(max(0.0, min(dur, drag_t)))
         self.seek_to(max(0.0, min(dur, drag_t)))
 
     def _on_ruler_drag_end(self, _gesture, _offset_x, _offset_y):
@@ -2373,8 +2450,8 @@ class VideoEditorView(Gtk.Box):
                     return "p1"
                 if math.hypot(x - x2, y - y2) <= h_rad:
                     return "p2"
-                dist = video_utils.point_to_line_dist(x, y, x1, y1, x2, y2) if hasattr(video_utils, "point_to_line_dist") else 999.0
-                if dist <= 14.0 or (min(x1, x2) - 8 <= x <= max(x1, x2) + 8 and min(y1, y2) - 8 <= y <= max(y1, y2) + 8):
+                dist = video_utils.point_to_line_dist(x, y, x1, y1, x2, y2)
+                if dist <= 14.0:
                     return "inside"
                 return None
             else:
@@ -3003,9 +3080,14 @@ class VideoEditorView(Gtk.Box):
             for ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"):
                 f.add_pattern(f"*{ext}")
                 f.add_pattern(f"*{ext.upper()}")
+            all_filter = Gtk.FileFilter()
+            all_filter.set_name(t("filter_all_files"))
+            all_filter.add_pattern("*")
             filters = Gio.ListStore.new(Gtk.FileFilter)
             filters.append(f)
+            filters.append(all_filter)
             dialog.set_filters(filters)
+            dialog.set_default_filter(f)
 
             def _on_open_done(_dlg, result):
                 try:
@@ -3026,6 +3108,17 @@ class VideoEditorView(Gtk.Box):
                 t("btn_open_video"),
                 t("btn_cancel"),
             )
+            f = Gtk.FileFilter()
+            f.set_name(t("lbl_ext_audio"))
+            for ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"):
+                f.add_pattern(f"*{ext}")
+                f.add_pattern(f"*{ext.upper()}")
+            fc.add_filter(f)
+            all_filter = Gtk.FileFilter()
+            all_filter.set_name(t("filter_all_files"))
+            all_filter.add_pattern("*")
+            fc.add_filter(all_filter)
+            fc.set_filter(f)
             def _on_resp(_dlg, resp):
                 if resp == Gtk.ResponseType.ACCEPT:
                     gf = fc.get_file()
@@ -3044,12 +3137,8 @@ class VideoEditorView(Gtk.Box):
                 self.ext_media_file = None
             if audio_path and os.path.isfile(audio_path):
                 self.ext_media_file = Gtk.MediaFile.new_for_filename(audio_path)
-                ea = self.model.external_audio
-                vol = ea.get("volume", 1.0) if ea else 1.0
-                self.ext_media_file.set_volume(vol)
-                self.ext_media_file.seek(int(self.current_time * 1_000_000))
-                if self.is_playing:
-                    self.ext_media_file.play()
+                self._ext_media_path = audio_path
+                self._sync_ext_audio_preview(self.current_time, playing=self.is_playing, force_seek=True)
         except Exception:
             pass
         self._refresh_external_audio_ui()
@@ -3095,6 +3184,7 @@ class VideoEditorView(Gtk.Box):
             except Exception:
                 pass
             self.ext_media_file = None
+        self._ext_media_path = None
         if self.media_file:
             try:
                 self.media_file.set_muted(self.is_video_muted)
@@ -3303,17 +3393,59 @@ class VideoEditorView(Gtk.Box):
             dlg.connect("response", _on_response)
             dlg.present()
 
+    def _confirm_save_as_overwrite(self, out_path, chosen_name, res_str, fmt_str, close_after_save=False):
+        heading = t("confirm_overwrite_title")
+        body = t("confirm_overwrite_body").format(name=chosen_name)
+
+        def _handle(choice):
+            if choice == "replace":
+                self._start_export(
+                    out_path,
+                    export_resolution=res_str,
+                    export_format=fmt_str,
+                    close_after_save=close_after_save,
+                )
+
+        win = self.get_root() or self.window
+        if hasattr(Adw, "AlertDialog") and win is not None:
+            dlg = Adw.AlertDialog(heading=heading, body=body)
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("replace", t("btn_replace"))
+            dlg.set_response_appearance("replace", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+
+            def _on_choice(_d, result):
+                try:
+                    resp = _d.choose_finish(result)
+                except Exception:
+                    resp = "cancel"
+                _handle(resp)
+
+            dlg.choose(win, None, _on_choice)
+        else:
+            dlg = Adw.MessageDialog(
+                transient_for=win,
+                heading=heading,
+                body=body,
+            )
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("replace", t("btn_replace"))
+            dlg.set_response_appearance("replace", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+            dlg.connect("response", lambda _d, resp: _handle(resp))
+            dlg.present()
+
     def _show_save_as_dialog(self, close_after_save=False):
+        win = self.get_root() or self.window
+        if getattr(self, "_save_as_dialog_open", False):
+            return
+        if win is not None and hasattr(win, "get_visible_dialog") and win.get_visible_dialog():
+            return
+
         base, _ext = os.path.splitext(self.video_path)
         def_name = f"{os.path.basename(base)}_edited.mp4"
-
-        dlg = Adw.MessageDialog(
-            transient_for=self.window,
-            heading=t("dialog_export_title"),
-        )
-        dlg.add_response("cancel", t("btn_cancel"))
-        dlg.add_response("export", t("btn_export"))
-        dlg.set_response_appearance("export", Adw.ResponseAppearance.SUGGESTED)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_start(12)
@@ -3323,6 +3455,7 @@ class VideoEditorView(Gtk.Box):
         # Name Entry
         entry_name = Gtk.Entry()
         entry_name.set_text(def_name)
+        entry_name.set_activates_default(True)
         box.append(entry_name)
 
         # Format & Resolution Rows
@@ -3338,64 +3471,84 @@ class VideoEditorView(Gtk.Box):
         row_res.append(combo_res)
         box.append(row_res)
 
-        dlg.set_extra_child(box)
+        def _on_fmt_changed(_combo, _pspec):
+            target_ext = ".gif" if combo_fmt.get_selected() == 1 else ".mp4"
+            updated = sanitize_export_filename(entry_name.get_text(), def_name, ext=target_ext)
+            if updated != entry_name.get_text():
+                entry_name.set_text(updated)
 
-        def _on_resp(_d, resp):
-            if resp == "export":
-                chosen_name = entry_name.get_text().strip() or def_name
-                is_gif_choice = (combo_fmt.get_selected() == 1)
-                res_idx = combo_res.get_selected()
-                res_str = "native" if res_idx == 0 else ("1080p" if res_idx == 1 else "720p")
+        combo_fmt.connect("notify::selected", _on_fmt_changed)
 
-                if is_gif_choice:
-                    if not chosen_name.lower().endswith(".gif"):
-                        chosen_name = f"{os.path.splitext(chosen_name)[0]}.gif"
-                    fmt_str = "gif"
-                else:
-                    if not chosen_name.lower().endswith(".mp4"):
-                        chosen_name = f"{os.path.splitext(chosen_name)[0]}.mp4"
-                    fmt_str = "mp4"
+        def _handle_resp(resp):
+            self._save_as_dialog_open = False
+            if resp != "export":
+                return
+            is_gif_choice = (combo_fmt.get_selected() == 1)
+            fmt_str = "gif" if is_gif_choice else "mp4"
+            target_ext = f".{fmt_str}"
+            res_idx = combo_res.get_selected()
+            res_str = "native" if res_idx == 0 else ("1080p" if res_idx == 1 else "720p")
 
-                out_path = os.path.join(os.path.dirname(self.video_path), chosen_name)
+            chosen_name = sanitize_export_filename(entry_name.get_text(), def_name, ext=target_ext)
+            out_path = os.path.join(os.path.dirname(self.video_path), chosen_name)
+            if os.path.exists(out_path):
+                self._confirm_save_as_overwrite(
+                    out_path, chosen_name, res_str, fmt_str, close_after_save=close_after_save
+                )
+            else:
                 self._start_export(
                     out_path,
                     export_resolution=res_str,
                     export_format=fmt_str,
                     close_after_save=close_after_save,
                 )
-            # If resp == "cancel": do nothing, window stays open!
 
-        dlg.connect("response", _on_resp)
-        dlg.present()
+        self._save_as_dialog_open = True
+        if hasattr(Adw, "AlertDialog") and win is not None:
+            dlg = Adw.AlertDialog(heading=t("dialog_export_title"))
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("export", t("btn_export"))
+            dlg.set_response_appearance("export", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("export")
+            dlg.set_close_response("cancel")
+            dlg.set_extra_child(box)
+
+            def _on_choice(_d, result):
+                try:
+                    resp = _d.choose_finish(result)
+                except Exception:
+                    resp = "cancel"
+                _handle_resp(resp)
+
+            dlg.choose(win, None, _on_choice)
+        else:
+            dlg = Adw.MessageDialog(
+                transient_for=win,
+                heading=t("dialog_export_title"),
+            )
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("export", t("btn_export"))
+            dlg.set_response_appearance("export", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("export")
+            dlg.set_close_response("cancel")
+            dlg.set_extra_child(box)
+            dlg.connect("response", lambda _d, resp: _handle_resp(resp))
+            dlg.present()
 
     def _confirm_overwrite(self):
         self.open_save_choice_dialog(close_after_save=False)
 
-    def _start_export(self, out_path, export_resolution="native", export_format="mp4", close_after_save=False):
-        self.progress_banner.set_visible(True)
-        self.progress_bar.set_fraction(0.0)
-        self.progress_bar.set_text(t("exporting_video"))
-
-        if hasattr(self, "_cancel_export_handler_id") and self._cancel_export_handler_id:
-            try:
-                self.btn_cancel_export.disconnect(self._cancel_export_handler_id)
-            except Exception:
-                pass
-            self._cancel_export_handler_id = None
-
-        cancel_event = threading.Event()
-        self._active_export_cancel = cancel_event
-        self._cancel_export_handler_id = self.btn_cancel_export.connect("clicked", lambda _b: cancel_event.set())
-
-        # Prepare Overlay items and Temporal Blur items
+    def _prepare_export_overlays_and_blurs(self, ov_tmp_dir):
+        """
+        Separate blur regions from vector/text overlays and coalesce non-blur overlays
+        that share the exact (start, end) time range into a single transparent PNG.
+        """
         blur_items = []
         overlay_items = []
         temp_pngs = []
-        ov_tmp_dir = tempfile.mkdtemp(prefix="sadeem_ov_")
+        grouped_markups = {}
 
-        # 1. Separate blur items and visual markup items
         for ov in self.model.overlays:
-            # Map source range to output ranges
             out_ranges = self.model.map_source_range_to_output_ranges(ov["start"], ov["end"])
             if not out_ranges:
                 continue
@@ -3417,16 +3570,50 @@ class VideoEditorView(Gtk.Box):
                         "blur_strength": ov.get("blur_strength", 50),
                     })
             else:
-                # Render transparent PNG into private temp directory using mkstemp
-                fd, png_path = tempfile.mkstemp(prefix=f"ov_{ov['id']}_", suffix=".png", dir=ov_tmp_dir)
-                os.close(fd)
-                img = markup_renderer.render_markup_to_pil([ov], self.video_w, self.video_h, skip_blur=True)
-                img.save(png_path, format="PNG")
-                temp_pngs.append(png_path)
-                overlay_items.append({
-                    "png_path": png_path,
-                    "out_ranges": out_ranges,
-                })
+                time_key = (
+                    round(float(ov.get("start", 0.0)), 6),
+                    round(float(ov.get("end", 0.0)), 6),
+                )
+                if time_key not in grouped_markups:
+                    grouped_markups[time_key] = {
+                        "overlays": [],
+                        "out_ranges": out_ranges,
+                    }
+                grouped_markups[time_key]["overlays"].append(ov)
+
+        for idx, group in enumerate(grouped_markups.values()):
+            fd, png_path = tempfile.mkstemp(prefix=f"ov_grp_{idx}_", suffix=".png", dir=ov_tmp_dir)
+            os.close(fd)
+            img = markup_renderer.render_markup_to_pil(
+                group["overlays"], self.video_w, self.video_h, skip_blur=True
+            )
+            img.save(png_path, format="PNG")
+            temp_pngs.append(png_path)
+            overlay_items.append({
+                "png_path": png_path,
+                "out_ranges": group["out_ranges"],
+            })
+
+        return overlay_items, blur_items, temp_pngs
+
+    def _start_export(self, out_path, export_resolution="native", export_format="mp4", close_after_save=False):
+        self.progress_banner.set_visible(True)
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text(t("exporting_video"))
+
+        if hasattr(self, "_cancel_export_handler_id") and self._cancel_export_handler_id:
+            try:
+                self.btn_cancel_export.disconnect(self._cancel_export_handler_id)
+            except Exception:
+                pass
+            self._cancel_export_handler_id = None
+
+        cancel_event = threading.Event()
+        self._active_export_cancel = cancel_event
+        self._cancel_export_handler_id = self.btn_cancel_export.connect("clicked", lambda _b: cancel_event.set())
+
+        ov_tmp_dir = tempfile.mkdtemp(prefix="sadeem_ov_")
+        overlay_items, blur_items, temp_pngs = self._prepare_export_overlays_and_blurs(ov_tmp_dir)
 
         # Mute ranges from audio segments + explicit mute ranges
         mute_ranges = self.model.get_muted_source_ranges()
@@ -3590,6 +3777,7 @@ class VideoEditorView(Gtk.Box):
             if self.ext_media_file:
                 self.ext_media_file.pause()
                 self.ext_media_file = None
+            self._ext_media_path = None
         except Exception:
             pass
 

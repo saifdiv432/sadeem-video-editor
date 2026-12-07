@@ -47,6 +47,11 @@ SADEEM_VIDEO_CSS = """
     border-left: 1px solid rgba(255, 255, 255, 0.08);
 }
 
+.sadeem-sidebar-shell:dir(rtl) {
+    border-left: none;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 /* Floating / Top Interaction Toolbar */
 .top-toolbar-card {
     background-color: rgba(24, 24, 29, 0.92);
@@ -496,8 +501,12 @@ class VideoEditorWindow(Adw.ApplicationWindow):
             for ext in video_utils.VIDEO_EXTS:
                 v_filter.add_pattern(f"*{ext}")
                 v_filter.add_pattern(f"*{ext.upper()}")
+            all_filter = Gtk.FileFilter()
+            all_filter.set_name(t("filter_all_files"))
+            all_filter.add_pattern("*")
             filters = Gio.ListStore.new(Gtk.FileFilter)
             filters.append(v_filter)
+            filters.append(all_filter)
             dialog.set_filters(filters)
             dialog.set_default_filter(v_filter)
 
@@ -524,7 +533,13 @@ class VideoEditorWindow(Adw.ApplicationWindow):
             v_filter.set_name(t("filter_video_files"))
             for ext in video_utils.VIDEO_EXTS:
                 v_filter.add_pattern(f"*{ext}")
+                v_filter.add_pattern(f"*{ext.upper()}")
             fc.add_filter(v_filter)
+            all_filter = Gtk.FileFilter()
+            all_filter.set_name(t("filter_all_files"))
+            all_filter.add_pattern("*")
+            fc.add_filter(all_filter)
+            fc.set_filter(v_filter)
 
             def _on_response(_dlg, res_id):
                 if res_id == Gtk.ResponseType.ACCEPT:

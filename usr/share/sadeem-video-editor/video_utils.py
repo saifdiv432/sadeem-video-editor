@@ -6,15 +6,33 @@ for Sadeem Video Editor using ffprobe and ffmpeg.
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import tempfile
 
-VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi",
+    ".m4v", ".flv", ".ts", ".m2ts", ".3gp", ".ogv", ".wmv", ".mpeg",
+}
 
 _FFPROBE_BIN = shutil.which("ffprobe")
 _FFMPEG_BIN = shutil.which("ffmpeg")
+
+
+def point_to_line_dist(px, py, x1, y1, x2, y2):
+    """Return shortest Euclidean distance from point (px, py) to segment (x1, y1)-(x2, y2)."""
+    dx = float(x2) - float(x1)
+    dy = float(y2) - float(y1)
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-9:
+        return math.hypot(float(px) - float(x1), float(py) - float(y1))
+    t = ((float(px) - float(x1)) * dx + (float(py) - float(y1)) * dy) / seg_len_sq
+    t = max(0.0, min(1.0, t))
+    proj_x = float(x1) + t * dx
+    proj_y = float(y1) + t * dy
+    return math.hypot(float(px) - proj_x, float(py) - proj_y)
 
 
 def is_video_file(path):
