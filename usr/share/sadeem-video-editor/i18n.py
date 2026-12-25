@@ -10,21 +10,24 @@ import os
 
 
 def detect_system_language():
-    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+    saw_env = False
+    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         val = os.environ.get(var)
         if val:
-            prefix = val.split(".")[0].split("_")[0].lower()
+            saw_env = True
+            prefix = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
             if prefix in ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"):
                 return prefix
     try:
         loc = locale.getlocale()[0]
         if loc:
+            saw_env = True
             prefix = loc.split("_")[0].lower()
             if prefix in ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"):
                 return prefix
     except Exception:
         pass
-    return "ar"
+    return "en" if saw_env else "ar"
 
 
 LANG = detect_system_language()

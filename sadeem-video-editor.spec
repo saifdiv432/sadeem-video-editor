@@ -1,5 +1,5 @@
 Name:           sadeem-video-editor
-Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
 Release:        1
 Summary:        Sadeem Video Editor — Native GTK4 + Libadwaita Non-Linear Video Editor
 License:        GPL-3.0-or-later
@@ -15,6 +15,10 @@ Requires:       python3-cairo
 Requires:       python3-pillow
 Requires:       hicolor-icon-theme
 Requires:       (ffmpeg or ffmpeg-free)
+Requires:       gstreamer1-plugins-base
+Requires:       gstreamer1-plugins-good
+Requires:       gstreamer1-plugins-bad-free
+Recommends:     gstreamer1-plugin-libav
 
 %description
 Sadeem Video Editor (محرر فيديو سديم) is a fast, native GTK4 + Libadwaita

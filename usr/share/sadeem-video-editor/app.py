@@ -812,6 +812,7 @@ class SadeemVideoEditorApp(Adw.Application):
 
 
 def main():
+    GLib.set_prgname(APP_ID)
     app = SadeemVideoEditorApp()
     return app.run(sys.argv)
 

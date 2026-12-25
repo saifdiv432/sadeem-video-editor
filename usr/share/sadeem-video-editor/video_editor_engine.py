@@ -77,7 +77,8 @@ def _detect_h264_encoder():
     except Exception:
         encoders = ""
 
-    for enc in ["libx264", "libopenh264", "h264_vaapi", "mpeg4"]:
+    # Prefer verified hardware VA-API before software H.264 encoders
+    for enc in ["h264_vaapi", "libx264", "libopenh264", "mpeg4"]:
         if enc in encoders:
             if enc == "h264_vaapi":
                 vaapi_dev = _find_vaapi_device()
@@ -306,8 +307,13 @@ def export_video(
     target_duration = max(0.1, sum((e - s) / sp for s, e, sp in effective_segments))
     has_audio = _has_audio_stream(input_path)
 
-    # 2. Check conditions
+    # 2. Check conditions (ignore no-op full-frame crop_box so stream copy remains eligible)
+    src_w, src_h = _get_video_dimensions(input_path)
     has_crop = bool(crop_box and len(crop_box) == 4 and crop_box[2] > 0 and crop_box[3] > 0)
+    if has_crop and src_w > 0 and src_h > 0:
+        cx_c, cy_c, cw_c, ch_c = crop_box
+        if cx_c <= 1 and cy_c <= 1 and cw_c >= src_w - 1 and ch_c >= src_h - 1:
+            has_crop = False
     has_blur = bool(blur_items and len(blur_items) > 0)
     has_multi_overlays = bool(overlay_items and len(overlay_items) > 0)
     has_single_overlay = bool(overlay_png_path and os.path.isfile(overlay_png_path))
@@ -344,23 +350,31 @@ def export_video(
         and not needs_scale
     )
 
-    # Temporary output for atomic write
+    # Temporary output for atomic write (unique per export & matching container extension)
     out_dir = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(out_dir, exist_ok=True)
-    ext = ".gif" if is_gif else ".mp4"
-    tmp_out = os.path.join(out_dir, f".sadeem_export_{os.getpid()}_{os.path.basename(output_path)}")
-    if not tmp_out.endswith(ext):
-        tmp_out += ext
+    orig_ext = os.path.splitext(output_path)[1].lower()
+    if is_gif:
+        ext = ".gif"
+    elif orig_ext in (".mp4", ".m4v", ".mov", ".mkv"):
+        ext = orig_ext
+    else:
+        ext = ".mp4"
+    fd_tmp, tmp_out = tempfile.mkstemp(prefix=".sadeem_export_", suffix=ext, dir=out_dir)
+    os.close(fd_tmp)
+    use_faststart = ext in (".mp4", ".m4v", ".mov")
 
     cmd = [_FFMPEG_BIN, "-y", "-hide_banner"]
 
     # -------------------------------------------------------------------------
     # CASE 1: STREAM COPY FAST PATH
-    # Single segment starting at ~0.0s, 1.0x speed, no crop/blur/overlays/audio edits
+    # Single segment, 1.0x speed, no crop/blur/overlays/audio edits
     # -------------------------------------------------------------------------
     if can_stream_copy:
         s0, e0, _sp = effective_segments[0]
-        seg_dur = max(0.1, e0)
+        seg_dur = max(0.1, e0 - s0)
+        if s0 > 0.05:
+            cmd.extend(["-ss", f"{s0:.3f}"])
         cmd.extend(["-i", input_path])
         cmd.extend(["-t", f"{seg_dur:.3f}"])
         cmd.extend(["-c:v", "copy"])
@@ -368,7 +382,8 @@ def export_video(
             cmd.append("-an")
         else:
             cmd.extend(["-c:a", "copy"])
-        cmd.extend(["-movflags", "+faststart"])
+        if use_faststart:
+            cmd.extend(["-movflags", "+faststart"])
 
     # -------------------------------------------------------------------------
     # CASE 2: FULL RE-ENCODE PIPELINE
@@ -635,17 +650,29 @@ def export_video(
         if is_gif:
             pass  # gif muxer
         else:
+            # Resolution-aware bitrate for fixed-bitrate/VAAPI encoders so 1080p60/4K stays crisp
+            eff_h = 720 if export_resolution == "720p" else (1080 if export_resolution == "1080p" else (src_h or 1080))
+            if eff_h >= 2160:
+                target_br = "18M"
+            elif eff_h >= 1440:
+                target_br = "12M"
+            elif eff_h >= 1080:
+                target_br = "8M"
+            else:
+                target_br = "4M"
+
             if encoder == "libopenh264":
-                enc_args = ["-c:v", "libopenh264", "-b:v", "4M", "-pix_fmt", "yuv420p"]
+                enc_args = ["-c:v", "libopenh264", "-b:v", target_br, "-pix_fmt", "yuv420p"]
             elif encoder == "h264_vaapi":
-                enc_args = ["-c:v", "h264_vaapi", "-b:v", "4M"]
+                enc_args = ["-c:v", "h264_vaapi", "-qp", "22"]
             elif encoder == "mpeg4":
                 enc_args = ["-c:v", "mpeg4", "-q:v", "4"]
             else:
                 enc_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"]
 
             cmd.extend(enc_args)
-            cmd.extend(["-movflags", "+faststart"])
+            if use_faststart:
+                cmd.extend(["-movflags", "+faststart"])
 
     # Progress reporting pipe
     cmd.extend(["-progress", "pipe:1", tmp_out])

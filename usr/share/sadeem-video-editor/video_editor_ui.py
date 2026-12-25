@@ -1274,8 +1274,21 @@ class VideoEditorView(Gtk.Box):
     # -------------------------------------------------------------------------
     # TOOL SELECTION
     # -------------------------------------------------------------------------
+    def _is_full_frame_crop(self, cb=None):
+        box = self.crop_box if cb is None else cb
+        if not box or len(box) != 4:
+            return True
+        cx, cy, cw, ch = box
+        vw = int(round(self.video_w))
+        vh = int(round(self.video_h))
+        return cx <= 1 and cy <= 1 and cw >= vw - 1 and ch >= vh - 1
+
     def set_active_tool(self, tool_id):
+        prev_tool = self.active_tool
         self.active_tool = tool_id
+        # Clear no-op full-frame crop box when switching away from crop tool so stream-copy stays enabled
+        if prev_tool == "crop" and tool_id != "crop" and self._is_full_frame_crop():
+            self.crop_box = None
         if tool_id == "select":
             self.selected_type = "segment"
         elif tool_id == "crop":
@@ -1313,10 +1326,27 @@ class VideoEditorView(Gtk.Box):
             self.media_file.connect("notify::duration", self._on_media_duration)
             self.media_file.connect("notify::playing", self._on_media_playing)
             self.media_file.connect("notify::ended", self._on_media_ended)
+        except Exception as exc:
+            # Show explicit error toast if GStreamer codecs/preview cannot load (VED-02)
+            try:
+                if self.window and hasattr(self.window, "add_toast"):
+                    self.window.add_toast(Adw.Toast(title=str(exc)))
+            except Exception:
+                pass
+
+        if self.media_file is not None:
+            try:
+                self.media_file.connect("notify::error", self._on_media_error)
+            except Exception:
+                pass
+
+    def _on_media_error(self, mf, _pspec):
+        try:
+            err = mf.get_error()
+            if err and self.window and hasattr(self.window, "add_toast"):
+                self.window.add_toast(Adw.Toast(title=str(err.message if hasattr(err, "message") else err)))
         except Exception:
             pass
-
-        self._start_poll_timer()
 
     def _on_media_prepared(self, _media, _pspec):
         try:
@@ -1357,9 +1387,14 @@ class VideoEditorView(Gtk.Box):
         self.is_playing = mf.get_playing()
         icon = "media-playback-pause-symbolic" if self.is_playing else "media-playback-start-symbolic"
         self.btn_pb_play.set_icon_name(safe_icon([icon]))
+        if self.is_playing:
+            self._start_poll_timer()
+        else:
+            self._stop_poll_timer()
 
     def _on_media_ended(self, mf, _pspec):
         self.is_playing = False
+        self._stop_poll_timer()
         self.btn_pb_play.set_icon_name(safe_icon(["media-playback-start-symbolic"]))
         if self.ext_media_file:
             try:
@@ -3272,6 +3307,8 @@ class VideoEditorView(Gtk.Box):
             self.history[-1] = state
         else:
             self.history.append(state)
+            if len(self.history) > 100:
+                self.history = self.history[-100:]
         self._last_history_coalesce = coalesce_key
         self._last_history_coalesce_ts = now
         self.redo_stack.clear()
@@ -3597,6 +3634,24 @@ class VideoEditorView(Gtk.Box):
         return overlay_items, blur_items, temp_pngs
 
     def _start_export(self, out_path, export_resolution="native", export_format="mp4", close_after_save=False):
+        if getattr(self, "_is_exporting", False):
+            return
+        # Prevent corrupting incompatible containers (.webm/.avi/.flv/.wmv) when overwriting in-place
+        out_ext = os.path.splitext(out_path)[1].lower()
+        if export_format != "gif" and os.path.abspath(out_path) == os.path.abspath(self.video_path):
+            if out_ext not in (".mp4", ".m4v", ".mov", ".mkv"):
+                base, _ = os.path.splitext(out_path)
+                out_path = f"{base}_edited.mp4"
+
+        self._is_exporting = True
+        if hasattr(self, "btn_save") and self.btn_save is not None:
+            self.btn_save.set_sensitive(False)
+        if getattr(self, "is_playing", False):
+            try:
+                self._pause()
+            except Exception:
+                pass
+
         self.progress_banner.set_visible(True)
         self.progress_bar.set_fraction(0.0)
         self.progress_bar.set_text(t("exporting_video"))
@@ -3613,8 +3668,7 @@ class VideoEditorView(Gtk.Box):
         self._cancel_export_handler_id = self.btn_cancel_export.connect("clicked", lambda _b: cancel_event.set())
 
         ov_tmp_dir = tempfile.mkdtemp(prefix="sadeem_ov_")
-        overlay_items, blur_items, temp_pngs = self._prepare_export_overlays_and_blurs(ov_tmp_dir)
-
+        effective_crop = None if self._is_full_frame_crop() else self.crop_box
         # Mute ranges from audio segments + explicit mute ranges
         mute_ranges = self.model.get_muted_source_ranges()
 
@@ -3633,7 +3687,9 @@ class VideoEditorView(Gtk.Box):
         def _worker():
             success = False
             err = None
+            temp_pngs = []
             try:
+                overlay_items, blur_items, temp_pngs = self._prepare_export_overlays_and_blurs(ov_tmp_dir)
                 success, err = video_editor_engine.export_video(
                     input_path=self.video_path,
                     output_path=out_path,
@@ -3645,7 +3701,7 @@ class VideoEditorView(Gtk.Box):
                     audio_fade=self.audio_fade,
                     external_audio=self.model.external_audio,
                     external_audio_clips=self.model.external_audio_clips,
-                    crop_box=self.crop_box,
+                    crop_box=effective_crop,
                     overlay_items=overlay_items,
                     blur_items=blur_items,
                     export_resolution=export_resolution,
@@ -3666,8 +3722,11 @@ class VideoEditorView(Gtk.Box):
                     shutil.rmtree(ov_tmp_dir, ignore_errors=True)
 
             def _done():
+                self._is_exporting = False
                 if getattr(self, "_closed", False):
                     return GLib.SOURCE_REMOVE
+                if hasattr(self, "btn_save") and self.btn_save is not None:
+                    self.btn_save.set_sensitive(True)
                 if hasattr(self, "_cancel_export_handler_id") and self._cancel_export_handler_id:
                     try:
                         self.btn_cancel_export.disconnect(self._cancel_export_handler_id)
