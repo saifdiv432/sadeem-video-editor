@@ -989,7 +989,7 @@ class VideoEditorView(Gtk.Box):
                     def _focus_text_entry_once(entry=entry_txt):
                         if entry.get_parent() is not None:
                             entry.grab_focus()
-                            if entry.get_text() == (t("lbl_text_content") or "نص"):
+                            if entry.get_text() == (t("lbl_text_content") or "Text"):
                                 entry.select_region(0, -1)
                             else:
                                 entry.set_position(-1)
@@ -2690,7 +2690,7 @@ class VideoEditorView(Gtk.Box):
 
         s_t = self.current_time
         e_t = min(self.duration_sec, s_t + 3.0)
-        txt = self.pending_text.strip() if getattr(self, "pending_text", None) and self.pending_text.strip() else (t("lbl_text_content") or "نص")
+        txt = self.pending_text.strip() if getattr(self, "pending_text", None) and self.pending_text.strip() else (t("lbl_text_content") or "Text")
         fs = self.markup_font_size
         est_w = max(120.0, len(txt) * fs * 0.8 + 32.0)
         est_h = max(44.0, fs * 1.5 + 24.0)

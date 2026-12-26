@@ -1229,9 +1229,12 @@ class TestVideoEditorAppAndUI(unittest.TestCase):
         finally:
             view._close_view()
 
-    def test_i18n_completeness_all_ten_languages(self):
-        """Item 5: Verify i18n completeness across all 10 supported locales."""
-        expected_locales = {"ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"}
+    def test_i18n_completeness_all_eighteen_languages(self):
+        """Item 5: Verify i18n completeness across all 18 supported locales."""
+        expected_locales = {
+            "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+            "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+        }
         self.assertEqual(set(i18n.LOCALES.keys()), expected_locales)
 
         required_keys = [
@@ -2154,13 +2157,45 @@ class TestPhase2AuditVideoEditorFixes(unittest.TestCase):
             with patch("i18n.locale.getlocale", return_value=("fr_FR", "UTF-8")):
                 self.assertEqual(i18n.detect_system_language(), "fr")
             with patch("i18n.locale.getlocale", return_value=(None, None)):
-                self.assertEqual(i18n.detect_system_language(), "ar")
+                self.assertEqual(i18n.detect_system_language(), "en")
+            with patch("i18n.locale.getlocale", return_value=("ja_JP", "UTF-8")):
+                self.assertEqual(i18n.detect_system_language(), "en")
 
-        # 4. New Phase 2 i18n keys exist in all 10 locales
-        for loc in i18n.LOCALES:
-            for k in ("filter_all_files", "confirm_overwrite_title", "confirm_overwrite_body", "btn_replace"):
-                val = i18n.LOCALES[loc].get(k, "")
-                self.assertTrue(isinstance(val, str) and len(val.strip()) > 0, f"Missing {k} for {loc}")
+        for env_val, expected in (
+            ("prs_AF.UTF-8", "fa"),
+            ("fa_AF.UTF-8", "fa"),
+            ("ps_AF.UTF-8", "ps"),
+            ("hi_IN.UTF-8", "hi"),
+            ("ur_PK.UTF-8", "ur"),
+            ("ms_MY.UTF-8", "ms"),
+            ("id_ID.UTF-8", "id"),
+            ("uz_UZ.UTF-8", "uz"),
+            ("tk_TM.UTF-8", "tk"),
+        ):
+            with patch.dict(os.environ, {"LANG": env_val}, clear=True):
+                self.assertEqual(i18n.detect_system_language(), expected, f"Failed for {env_val}")
+
+        for rtl_code in ("ar", "ur", "fa", "ps", "he", "prs", "fa_AF"):
+            self.assertTrue(i18n.is_rtl(rtl_code), f"{rtl_code} must be RTL")
+        for ltr_code in ("en", "fr", "hi", "ms", "id", "uz", "tk"):
+            self.assertFalse(i18n.is_rtl(ltr_code), f"{ltr_code} must be LTR")
+
+        # 4. 100% 18-language parity and placeholders
+        expected_langs = {
+            "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+            "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+        }
+        self.assertEqual(set(i18n.SUPPORTED_LANGUAGES), expected_langs)
+        self.assertEqual(set(i18n.LOCALES.keys()), expected_langs)
+        en_keys = set(i18n.LOCALES["en"].keys())
+        for loc in i18n.SUPPORTED_LANGUAGES:
+            self.assertEqual(set(i18n.LOCALES[loc].keys()), en_keys, f"Key mismatch in {loc}")
+            for k in en_keys:
+                val = i18n.LOCALES[loc][k]
+                self.assertIsInstance(val, str)
+                if k != "tool_":
+                    self.assertTrue(bool(val.strip()), f"Empty {k} for {loc}")
+            self.assertIn("demo.mp4", i18n.LOCALES[loc]["confirm_overwrite_body"].format(name="demo.mp4"))
 
 
 if __name__ == "__main__":

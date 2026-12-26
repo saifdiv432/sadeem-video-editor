@@ -747,7 +747,7 @@ class SadeemVideoEditorApp(Adw.Application):
     def do_startup(self):
         Adw.Application.do_startup(self)
 
-        if i18n.LANG == "ar":
+        if i18n.is_rtl():
             Gtk.Widget.set_default_direction(Gtk.TextDirection.RTL)
         else:
             Gtk.Widget.set_default_direction(Gtk.TextDirection.LTR)
