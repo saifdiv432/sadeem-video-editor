@@ -320,11 +320,12 @@ class VideoEditorView(Gtk.Box):
         self._canvas_drag_start_y = 0.0
         self._current_stroke = None
 
-        # Filmstrip cache (holding bytearrays to prevent GC corruption)
+        # Filmstrip & audio waveform caches (holding bytearrays to prevent GC corruption)
         self._filmstrip_dir = None
         self._filmstrip_files = []
         self._filmstrip_buffers = []
         self._filmstrip_surfaces = []
+        self._audio_peaks = []
 
         # Undo / Redo history
         self.history = []
@@ -340,6 +341,7 @@ class VideoEditorView(Gtk.Box):
         if self.video_path and os.path.isfile(self.video_path):
             self._load_media()
             self._generate_filmstrip()
+            self._generate_waveform_peaks()
 
         # Initial history snapshot
         self._push_history()
@@ -487,10 +489,16 @@ class VideoEditorView(Gtk.Box):
         main_box.append(self.sidebar_box)
 
     def _build_top_toolbar(self):
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        scroller.set_propagate_natural_height(True)
+        scroller.set_hexpand(True)
+        scroller.set_margin_top(6)
+        scroller.set_margin_bottom(6)
+
         container = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         container.set_halign(Gtk.Align.CENTER)
-        container.set_margin_top(6)
-        container.set_margin_bottom(6)
+        scroller.set_child(container)
 
         card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         card.add_css_class("top-toolbar-card")
@@ -499,12 +507,12 @@ class VideoEditorView(Gtk.Box):
 
         tools = [
             ("select", t("tool_select"), safe_icon(["edit-select-all-symbolic", "pointer-symbolic"])),
-            ("crop", t("tool_crop"), safe_icon(["transform-crop-symbolic"])),
+            ("crop", t("tool_crop"), safe_icon(["sadeem-crop-symbolic", "transform-crop-symbolic", "view-fullscreen-symbolic"])),
             ("freehand", t("tool_freehand"), safe_icon(["document-edit-symbolic"])),
-            ("arrow", t("tool_arrow"), safe_icon(["go-up-symbolic"])),
+            ("arrow", t("tool_arrow"), safe_icon(["sadeem-arrow-symbolic", "go-up-symbolic"])),
             ("rect", t("tool_rect"), safe_icon(["media-playback-stop-symbolic"])),
             ("ellipse", t("tool_ellipse"), safe_icon(["media-record-symbolic"])),
-            ("text", t("tool_text"), safe_icon(["insert-text-symbolic"])),
+            ("text", t("tool_text"), safe_icon(["sadeem-text-symbolic", "insert-text-symbolic"])),
             ("blur", t("tool_blur"), safe_icon(["view-grid-symbolic", "weather-fog-symbolic"])),
         ]
 
@@ -512,6 +520,7 @@ class VideoEditorView(Gtk.Box):
         for tid, label, icon in tools:
             btn = Gtk.Button()
             btn.add_css_class("top-tool-btn")
+            btn.set_tooltip_text(label)
             b_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             b_box.append(Gtk.Image.new_from_icon_name(icon))
             b_box.append(Gtk.Label(label=label))
@@ -521,7 +530,7 @@ class VideoEditorView(Gtk.Box):
             self.top_tools[tid] = btn
 
         self._sync_top_toolbar()
-        return container
+        return scroller
 
     def _build_timeline_box(self):
         timeline_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1993,10 +2002,24 @@ class VideoEditorView(Gtk.Box):
         cr.rectangle(0, ay, w, ah)
         cr.fill()
 
-        # Waveform baseline strip
-        cr.set_source_rgba(0.16, 0.65, 0.50, 0.45)
-        cr.rectangle(0, ay + 7, w, ah - 14)
-        cr.fill()
+        # Real audio waveform peaks (or subtle baseline if still extracting / silent)
+        peaks = getattr(self, "_audio_peaks", None)
+        if peaks:
+            n_bars = len(peaks)
+            bar_step = w / float(n_bars)
+            bar_w = max(1.0, bar_step * 0.72)
+            mid_y = ay + ah / 2.0
+            max_half = max(3.0, (ah - 10) / 2.0)
+            cr.set_source_rgba(0.68, 0.74, 0.80, 0.55)
+            for idx, amp in enumerate(peaks):
+                bh = max(2.0, float(amp) * max_half * 2.0)
+                bx_p = idx * bar_step
+                cr.rectangle(bx_p, mid_y - bh / 2.0, bar_w, bh)
+            cr.fill()
+        else:
+            cr.set_source_rgba(0.68, 0.74, 0.80, 0.28)
+            cr.rectangle(0, ay + ah / 2.0 - 2.0, w, 4.0)
+            cr.fill()
 
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.25)
         layout.set_text(t("track_audio"), -1)
@@ -3287,6 +3310,57 @@ class VideoEditorView(Gtk.Box):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _generate_waveform_peaks(self, bars=240):
+        """Extract normalized audio peak amplitudes via ffmpeg for real timeline waveform rendering."""
+        if not self.video_path or not os.path.isfile(self.video_path):
+            return
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return
+
+        def _worker():
+            peaks = []
+            try:
+                cmd = [
+                    ffmpeg_bin, "-v", "error", "-nostdin",
+                    "-i", self.video_path,
+                    "-vn", "-ac", "1", "-ar", "4000",
+                    "-f", "s16le", "-",
+                ]
+                res = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+                raw = res.stdout or b""
+                if len(raw) >= 4:
+                    import array as _array
+                    samples = _array.array("h")
+                    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                    n = len(samples)
+                    if n > 0:
+                        step = max(1, n // bars)
+                        raw_peaks = []
+                        for i in range(0, n, step):
+                            chunk = samples[i : i + step]
+                            if chunk:
+                                pk = max(abs(min(chunk)), abs(max(chunk)))
+                                raw_peaks.append(pk / 32768.0)
+                            if len(raw_peaks) >= bars:
+                                break
+                        mx = max(raw_peaks) if raw_peaks else 0.0
+                        if mx > 0.01:
+                            peaks = [min(1.0, p / mx) for p in raw_peaks]
+            except Exception:
+                peaks = []
+
+            def _done():
+                if getattr(self, "_closed", False):
+                    return GLib.SOURCE_REMOVE
+                self._audio_peaks = peaks
+                self.timeline_area.queue_draw()
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     # -------------------------------------------------------------------------
     # HISTORY (UNDO / REDO)
     # -------------------------------------------------------------------------
@@ -3764,7 +3838,6 @@ class VideoEditorView(Gtk.Box):
             GLib.idle_add(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
-
     # Alias for backwards compatibility
     _execute_export = _start_export
 

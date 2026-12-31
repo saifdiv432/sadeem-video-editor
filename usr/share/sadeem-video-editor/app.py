@@ -74,8 +74,8 @@ SADEEM_VIDEO_CSS = """
     color: #ffffff;
 }
 .top-tool-btn-active {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 600;
 }
 
@@ -132,11 +132,11 @@ SADEEM_VIDEO_CSS = """
     min-width: 38px;
     min-height: 38px;
     padding: 0;
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 .video-btn-play:hover {
-    background-color: #942540;
+    background-color: shade(@accent_bg_color, 1.12);
 }
 
 .video-time-lbl {
@@ -147,9 +147,9 @@ SADEEM_VIDEO_CSS = """
 }
 
 .badge {
-    background-color: rgba(6, 182, 212, 0.15);
-    color: #22d3ee;
-    border-radius: 12px;
+    background-color: alpha(@window_fg_color, 0.12);
+    color: @window_fg_color;
+    border-radius: 6px;
     padding: 2px 8px;
     font-weight: 600;
     font-size: 11px;
@@ -158,42 +158,44 @@ SADEEM_VIDEO_CSS = """
 .badge-danger {
     background-color: rgba(239, 68, 68, 0.15);
     color: #ef4444;
-    border-radius: 12px;
+    border-radius: 6px;
     padding: 2px 8px;
     font-weight: 600;
     font-size: 11px;
 }
 
 .video-progress-banner {
-    background-color: rgba(122, 28, 51, 0.25);
-    border-radius: 8px;
-    border: 1px solid rgba(122, 28, 51, 0.5);
+    background-color: alpha(@accent_bg_color, 0.22);
+    border-radius: 10px;
+    border: 1px solid alpha(@accent_bg_color, 0.48);
     padding: 6px 12px;
 }
 
 .sadeem-btn {
-    border-radius: 6px;
+    border-radius: 10px;
     padding: 6px 14px;
     font-weight: 500;
 }
 .sadeem-btn-compact {
-    border-radius: 6px;
+    border-radius: 10px;
     padding: 4px 10px;
     font-size: 12px;
 }
 .sadeem-btn-active {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 .sadeem-btn-danger {
-    background-color: rgba(239, 68, 68, 0.15);
-    color: #ef4444;
-    border: 1px solid rgba(239, 68, 68, 0.3);
-    border-radius: 6px;
+    background-color: alpha(@window_fg_color, 0.08);
+    color: @window_fg_color;
+    border: 1px solid alpha(@window_fg_color, 0.16);
+    border-radius: 10px;
     padding: 4px 10px;
 }
 .sadeem-btn-danger:hover {
-    background-color: rgba(239, 68, 68, 0.28);
+    background-color: rgba(239, 68, 68, 0.24);
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.40);
 }
 
 .swatch-dot {
@@ -205,50 +207,50 @@ SADEEM_VIDEO_CSS = """
 }
 .swatch-dot-active {
     border-color: #ffffff;
-    outline: 2px solid #7a1c33;
+    outline: 2px solid @accent_bg_color;
 }
 
 .sadeem-scale highlight {
-    background-color: #7a1c33;
+    background-color: @accent_bg_color;
 }
 
 /* Welcome Screen */
 .welcome-container {
-    background-color: #141418;
+    background-color: @window_bg_color;
 }
 
 .welcome-title {
     font-size: 26px;
     font-weight: 800;
-    color: #f8fafc;
+    color: @window_fg_color;
 }
 
 .welcome-subtitle {
     font-size: 14px;
-    color: #94a3b8;
+    color: alpha(@window_fg_color, 0.72);
 }
 
 .welcome-drop-zone {
-    border: 2px dashed rgba(255, 255, 255, 0.16);
-    border-radius: 16px;
-    background-color: rgba(255, 255, 255, 0.02);
-    padding: 32px 48px;
+    border: 2px dashed alpha(@accent_bg_color, 0.42);
+    border-radius: 14px;
+    background-color: alpha(@accent_bg_color, 0.04);
+    padding: 28px 40px;
 }
 .welcome-drop-zone:hover {
-    border-color: #22d3ee;
-    background-color: rgba(34, 211, 238, 0.04);
+    border-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.10);
 }
 
 .welcome-open-btn {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-size: 15px;
     font-weight: 700;
-    border-radius: 24px;
-    padding: 10px 28px;
+    border-radius: 10px;
+    padding: 10px 24px;
 }
 .welcome-open-btn:hover {
-    background-color: #942540;
+    background-color: shade(@accent_bg_color, 1.12);
 }
 """
 
@@ -284,7 +286,10 @@ class VideoEditorWindow(Adw.ApplicationWindow):
         self._close_dialog_open = False
 
         self.set_title(t("app_name"))
+        self._ui_direction = Gtk.Widget.get_default_direction()
+        self.set_direction(Gtk.TextDirection.LTR)
         self.set_default_size(1080, 720)
+        self.set_size_request(560, 480)
 
         # Root Stack: "welcome" or "editor"
         self.root_stack = Gtk.Stack()
@@ -293,6 +298,7 @@ class VideoEditorWindow(Adw.ApplicationWindow):
 
         # Wrap root_stack in ToastOverlay so all in-app toasts display properly
         self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_direction(self._ui_direction)
         self.toast_overlay.set_child(self.root_stack)
         self.set_content(self.toast_overlay)
 
@@ -416,7 +422,7 @@ class VideoEditorWindow(Adw.ApplicationWindow):
 
         # Top Bar for Welcome
         hb = Adw.HeaderBar()
-        hb.set_title_widget(Adw.WindowTitle(title=t("welcome_title"), subtitle=t("app_name")))
+        hb.set_title_widget(Adw.WindowTitle(title=t("app_name"), subtitle=""))
         root.append(hb)
 
         # Center area
@@ -756,6 +762,44 @@ class SadeemVideoEditorApp(Adw.Application):
             Gtk.Widget.set_default_direction(Gtk.TextDirection.LTR)
 
         self._install_css()
+        self._register_standard_actions()
+
+    def _register_standard_actions(self):
+        about_act = Gio.SimpleAction.new("about", None)
+        about_act.connect("activate", self._on_about)
+        self.add_action(about_act)
+
+        sc_act = Gio.SimpleAction.new("shortcuts", None)
+        sc_act.connect("activate", self._on_shortcuts)
+        self.add_action(sc_act)
+        self.set_accels_for_action("app.shortcuts", ["F1", "<Primary>question"])
+
+    def _on_about(self, *_args):
+        dlg = Adw.AboutDialog(
+            application_name=t("app_name"),
+            application_icon=APP_ID,
+            version="1.0.6",
+            developer_name="Sadeem OS",
+            website="https://github.com/saifdiv432/sadeem-video-editor",
+        )
+        dlg.present(self.get_active_window())
+
+    def _on_shortcuts(self, *_args):
+        win = Gtk.ShortcutsWindow(transient_for=self.get_active_window(), modal=True)
+        sec = Gtk.ShortcutsSection(visible=True)
+        grp = Gtk.ShortcutsGroup(title=t("app_name"), visible=True)
+        for accel, lbl in [
+            ("space", t("action_play_pause") if hasattr(i18n, "t") else "Play / Pause"),
+            ("s", t("action_split")),
+            ("Delete", t("btn_delete")),
+            ("<Primary>z", t("btn_undo")),
+            ("<Primary>q", "Quit"),
+            ("F1", "Shortcuts"),
+        ]:
+            grp.append(Gtk.ShortcutsShortcut(accelerator=accel, title=lbl, visible=True))
+        sec.append(grp)
+        win.add_section(sec)
+        win.present()
 
     def _install_css(self):
         swatch_rules = []
@@ -768,10 +812,19 @@ class SadeemVideoEditorApp(Adw.Application):
             )
         full_css = SADEEM_VIDEO_CSS + "\n" + "\n".join(swatch_rules)
 
-        prov = Gtk.CssProvider()
-        prov.load_from_string(full_css)
         display = Gdk.Display.get_default()
         if display:
+            if os.path.isfile("/usr/share/sadeem-ui/sadeem-ui.css"):
+                try:
+                    base_p = Gtk.CssProvider()
+                    base_p.load_from_path("/usr/share/sadeem-ui/sadeem-ui.css")
+                    Gtk.StyleContext.add_provider_for_display(
+                        display, base_p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1
+                    )
+                except Exception:
+                    pass
+            prov = Gtk.CssProvider()
+            prov.load_from_string(full_css)
             Gtk.StyleContext.add_provider_for_display(
                 display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )

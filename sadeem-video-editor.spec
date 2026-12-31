@@ -1,5 +1,5 @@
 Name:           sadeem-video-editor
-Version:        %{?pkg_version}%{!?pkg_version:1.0.5}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.6}
 Release:        1
 Summary:        Sadeem Video Editor — Native GTK4 + Libadwaita Non-Linear Video Editor
 License:        GPL-3.0-or-later
