@@ -747,6 +747,9 @@ class SadeemVideoEditorApp(Adw.Application):
     def do_startup(self):
         Adw.Application.do_startup(self)
 
+        # Keep editor panels and controls readable regardless of host Light/Dark style
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
         if i18n.is_rtl():
             Gtk.Widget.set_default_direction(Gtk.TextDirection.RTL)
         else:

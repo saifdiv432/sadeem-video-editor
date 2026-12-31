@@ -366,7 +366,7 @@ class VideoEditorView(Gtk.Box):
         fname = os.path.basename(self.video_path) if self.video_path else t("app_name")
         self.window_title = Adw.WindowTitle(
             title=fname,
-            subtitle=f"{self.video_w}×{self.video_h} • {video_utils.format_duration(self.duration_sec)}",
+            subtitle=f"\u2066{self.video_w}×{self.video_h}\u2069 • {video_utils.format_duration(self.duration_sec)}",
         )
         hb.set_title_widget(self.window_title)
 
@@ -1373,14 +1373,24 @@ class VideoEditorView(Gtk.Box):
     def _on_media_duration(self, mf, _pspec):
         dur_us = mf.get_duration()
         if dur_us > 0:
+            prev_dur = self.duration_sec
             self.duration_sec = dur_us / 1_000_000.0
             self.model.duration = self.duration_sec
             if self.model.count() == 1:
                 self.model.segments[0]["end"] = self.duration_sec
             if len(self.model.audio_segments) == 1:
                 self.model.audio_segments[0]["end"] = self.duration_sec
+            if getattr(self, "window_title", None) is not None:
+                self.window_title.set_subtitle(
+                    f"\u2066{self.video_w}×{self.video_h}\u2069 • {video_utils.format_duration(self.duration_sec)}"
+                )
             self._update_time_display()
             self._update_timeline_height()
+            if abs(self.duration_sec - prev_dur) > 0.5:
+                if hasattr(self, "_rebuild_sidebar"):
+                    self._rebuild_sidebar()
+                if hasattr(self, "_load_filmstrip_async") and self.video_path:
+                    self._load_filmstrip_async()
             self.timeline_area.queue_draw()
 
     def _on_media_playing(self, mf, _pspec):

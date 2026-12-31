@@ -113,6 +113,54 @@ def _has_audio_stream(path):
         return False
 
 
+_MP4_COMPAT_VIDEO_CODECS = frozenset({"h264", "hevc", "h265", "mpeg4", "av1"})
+_MP4_COMPAT_AUDIO_CODECS = frozenset({"aac", "mp3", "alac", "ac3", "eac3"})
+
+
+def _get_stream_codecs(path):
+    """Return (video_codec, audio_codec) lowercase names via ffprobe, or ('', '') on failure."""
+    if not _FFPROBE_BIN or not os.path.isfile(path):
+        return "", ""
+    v_codec = ""
+    a_codec = ""
+    for sel, target in (("v:0", "v"), ("a:0", "a")):
+        try:
+            res = subprocess.run(
+                [
+                    _FFPROBE_BIN, "-v", "error",
+                    "-select_streams", sel,
+                    "-show_entries", "stream=codec_name",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    path,
+                ],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                val = res.stdout.strip().splitlines()[0].strip().lower()
+                if target == "v":
+                    v_codec = val
+                else:
+                    a_codec = val
+        except Exception:
+            pass
+    return v_codec, a_codec
+
+
+def _is_stream_copy_compatible(input_path, out_ext, has_audio, include_audio, vid_w, vid_h):
+    """Return True iff input codecs & dimensions can safely be stream-copied into out_ext."""
+    if vid_w > 0 and vid_h > 0 and (vid_w % 2 != 0 or vid_h % 2 != 0):
+        return False
+    ext = (out_ext or ".mp4").lower()
+    if ext not in (".mp4", ".m4v", ".mov"):
+        return True
+    v_codec, a_codec = _get_stream_codecs(input_path)
+    if v_codec not in _MP4_COMPAT_VIDEO_CODECS:
+        return False
+    if has_audio and include_audio and a_codec and a_codec not in _MP4_COMPAT_AUDIO_CODECS:
+        return False
+    return True
+
+
 def _get_video_dimensions(path):
     """Retrieve (width, height) in pixels of the primary video stream via ffprobe."""
     if not _FFPROBE_BIN or not os.path.isfile(path):
@@ -335,8 +383,24 @@ def export_video(
     is_multi_segment = len(effective_segments) > 1
     is_gif = (export_format or "").lower() == "gif"
     needs_scale = export_resolution in ("1080p", "720p")
+    orig_ext = os.path.splitext(output_path)[1].lower()
+    if is_gif:
+        ext = ".gif"
+    elif orig_ext in (".mp4", ".m4v", ".mov", ".mkv"):
+        ext = orig_ext
+    else:
+        ext = ".mp4"
+    stream_copy_compat = _is_stream_copy_compatible(
+        input_path,
+        ext,
+        has_audio,
+        not (mute_all or mute_original),
+        vid_w,
+        vid_h,
+    )
     can_stream_copy = (
-        not is_multi_segment
+        stream_copy_compat
+        and not is_multi_segment
         and effective_segments[0][0] <= 0.05
         and not has_speed_change
         and not has_crop
@@ -353,13 +417,6 @@ def export_video(
     # Temporary output for atomic write (unique per export & matching container extension)
     out_dir = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(out_dir, exist_ok=True)
-    orig_ext = os.path.splitext(output_path)[1].lower()
-    if is_gif:
-        ext = ".gif"
-    elif orig_ext in (".mp4", ".m4v", ".mov", ".mkv"):
-        ext = orig_ext
-    else:
-        ext = ".mp4"
     fd_tmp, tmp_out = tempfile.mkstemp(prefix=".sadeem_export_", suffix=ext, dir=out_dir)
     os.close(fd_tmp)
     use_faststart = ext in (".mp4", ".m4v", ".mov")
@@ -547,13 +604,23 @@ def export_video(
             filter_parts.append(f"[{cur_v_label}]crop={cw}:{ch}:{cx}:{cy}[vcrop]")
             cur_v_label = "vcrop"
 
-        # 7. Resolution Scaling
+        # 7. Resolution Scaling (apply 1080p/720p to shortest side so portrait videos keep full resolution,
+        # and always ensure even width/height for yuv420p/H.264 compatibility!)
         if export_resolution == "1080p":
-            filter_parts.append(f"[{cur_v_label}]scale=-2:1080:flags=lanczos[vscale]")
+            filter_parts.append(
+                f"[{cur_v_label}]scale='if(gt(ih,iw),1080,-2)':'if(gt(ih,iw),-2,1080)':flags=lanczos[vscale]"
+            )
             cur_v_label = "vscale"
         elif export_resolution == "720p":
-            filter_parts.append(f"[{cur_v_label}]scale=-2:720:flags=lanczos[vscale]")
+            filter_parts.append(
+                f"[{cur_v_label}]scale='if(gt(ih,iw),720,-2)':'if(gt(ih,iw),-2,720)':flags=lanczos[vscale]"
+            )
             cur_v_label = "vscale"
+        elif not is_gif:
+            filter_parts.append(
+                f"[{cur_v_label}]scale=trunc(iw/2)*2:trunc(ih/2)*2[veven]"
+            )
+            cur_v_label = "veven"
 
         # 8. Final Audio Track (Fade + External Mix/Replace)
         final_a_label = None
