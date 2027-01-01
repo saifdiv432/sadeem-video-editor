@@ -2198,6 +2198,56 @@ class TestPhase2AuditVideoEditorFixes(unittest.TestCase):
             self.assertIn("demo.mp4", i18n.LOCALES[loc]["confirm_overwrite_body"].format(name="demo.mp4"))
 
 
+class TestPhaseB1WaveformExtraction(unittest.TestCase):
+    def test_waveform_extraction_produces_peaks_and_logs_errors(self):
+        import subprocess as _sp
+        import tempfile as _tf
+        import time
+        from gi.repository import GLib
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not installed")
+
+        with _tf.TemporaryDirectory() as td:
+            aud_vid = os.path.join(td, "tone.mp4")
+            _sp.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=1.0",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    aud_vid,
+                ],
+                check=True,
+            )
+
+            view = video_editor_ui.VideoEditorView(video_path=aud_vid)
+            try:
+                deadline = time.time() + 8.0
+                ctx = GLib.MainContext.default()
+                while time.time() < deadline and not view._audio_peaks:
+                    while ctx.pending():
+                        ctx.iteration(False)
+                    time.sleep(0.05)
+                self.assertGreater(len(view._audio_peaks), 10, "Waveform peaks must be extracted for video with audio")
+                self.assertGreater(max(view._audio_peaks), 0.5)
+
+                # Verify errors are logged instead of swallowed silently
+                bad_vid = os.path.join(td, "corrupt.mp4")
+                with open(bad_vid, "wb") as fp:
+                    fp.write(b"not a valid media file")
+                view.video_path = bad_vid
+                with self.assertLogs(video_editor_ui._logger, level="WARNING") as cm:
+                    view._generate_waveform_peaks(bars=32)
+                    t0 = time.time()
+                    while time.time() - t0 < 5.0 and not cm.output:
+                        time.sleep(0.05)
+                self.assertTrue(any("Waveform extraction" in m for m in cm.output))
+            finally:
+                view._close_view()
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.flush()

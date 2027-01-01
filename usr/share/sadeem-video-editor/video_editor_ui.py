@@ -18,12 +18,16 @@ Features:
 
 import cairo
 import copy
+import logging
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
+
+_logger = logging.getLogger(__name__)
 
 import gi
 
@@ -3328,6 +3332,14 @@ class VideoEditorView(Gtk.Box):
                     "-f", "s16le", "-",
                 ]
                 res = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+                if res.returncode != 0:
+                    stderr_msg = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+                    _logger.warning(
+                        "Waveform extraction failed (rc=%s) for %s: %s",
+                        res.returncode,
+                        self.video_path,
+                        stderr_msg,
+                    )
                 raw = res.stdout or b""
                 if len(raw) >= 4:
                     import array as _array
@@ -3347,7 +3359,13 @@ class VideoEditorView(Gtk.Box):
                         mx = max(raw_peaks) if raw_peaks else 0.0
                         if mx > 0.01:
                             peaks = [min(1.0, p / mx) for p in raw_peaks]
-            except Exception:
+            except Exception as exc:
+                _logger.warning(
+                    "Waveform extraction exception for %s: %s",
+                    self.video_path,
+                    exc,
+                    exc_info=True,
+                )
                 peaks = []
 
             def _done():
