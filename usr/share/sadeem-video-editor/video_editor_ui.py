@@ -3484,9 +3484,11 @@ class VideoEditorView(Gtk.Box):
         """Presents dialog asking whether to overwrite original video or save a new copy beside it."""
         heading = t("save_choice_title")
         body = t("save_choice_body")
+        orig_ext = os.path.splitext(self.video_path or "")[1].lower()
+        can_overwrite = video_editor_engine.can_encode_extension(orig_ext)
 
         def _handle_choice(choice):
-            if choice == "overwrite":
+            if choice == "overwrite" and can_overwrite:
                 self._start_export(self.video_path, close_after_save=close_after_save)
             elif choice == "save_copy":
                 self._show_save_as_dialog(close_after_save=close_after_save)
@@ -3495,10 +3497,12 @@ class VideoEditorView(Gtk.Box):
         if hasattr(Adw, "AlertDialog"):
             dialog = Adw.AlertDialog(heading=heading, body=body)
             dialog.add_response("cancel", t("btn_cancel"))
-            dialog.add_response("overwrite", t("btn_overwrite"))
+            if can_overwrite:
+                dialog.add_response("overwrite", t("btn_overwrite"))
             dialog.add_response("save_copy", t("btn_save_copy_beside"))
 
-            dialog.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+            if can_overwrite:
+                dialog.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
             dialog.set_response_appearance("save_copy", Adw.ResponseAppearance.SUGGESTED)
             dialog.set_default_response("save_copy")
             dialog.set_close_response("cancel")
@@ -3518,10 +3522,12 @@ class VideoEditorView(Gtk.Box):
                 body=body,
             )
             dlg.add_response("cancel", t("btn_cancel"))
-            dlg.add_response("overwrite", t("btn_overwrite"))
+            if can_overwrite:
+                dlg.add_response("overwrite", t("btn_overwrite"))
             dlg.add_response("save_copy", t("btn_save_copy_beside"))
 
-            dlg.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+            if can_overwrite:
+                dlg.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
             dlg.set_response_appearance("save_copy", Adw.ResponseAppearance.SUGGESTED)
             dlg.set_default_response("save_copy")
             dlg.set_close_response("cancel")

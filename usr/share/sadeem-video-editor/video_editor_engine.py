@@ -116,6 +116,158 @@ def _has_audio_stream(path):
 _MP4_COMPAT_VIDEO_CODECS = frozenset({"h264", "hevc", "h265", "mpeg4", "av1"})
 _MP4_COMPAT_AUDIO_CODECS = frozenset({"aac", "mp3", "alac", "ac3", "eac3"})
 
+_CONTAINER_STREAM_COPY_CODECS = {
+    ".mp4": (_MP4_COMPAT_VIDEO_CODECS, _MP4_COMPAT_AUDIO_CODECS),
+    ".m4v": (_MP4_COMPAT_VIDEO_CODECS, _MP4_COMPAT_AUDIO_CODECS),
+    ".mov": (_MP4_COMPAT_VIDEO_CODECS, _MP4_COMPAT_AUDIO_CODECS),
+    ".mkv": (
+        frozenset({"h264", "hevc", "h265", "vp8", "vp9", "av1", "mpeg4", "theora"}),
+        frozenset({"aac", "mp3", "opus", "vorbis", "flac", "ac3", "eac3", "pcm_s16le"}),
+    ),
+    ".webm": (
+        frozenset({"vp8", "vp9", "av1"}),
+        frozenset({"opus", "vorbis"}),
+    ),
+    ".ogv": (
+        frozenset({"theora"}),
+        frozenset({"vorbis", "opus"}),
+    ),
+    ".ogg": (
+        frozenset({"theora"}),
+        frozenset({"vorbis", "opus"}),
+    ),
+    ".wmv": (
+        frozenset({"wmv1", "wmv2", "wmv3", "vc1"}),
+        frozenset({"wmav1", "wmav2", "mp3"}),
+    ),
+    ".asf": (
+        frozenset({"wmv1", "wmv2", "wmv3", "vc1"}),
+        frozenset({"wmav1", "wmav2", "mp3"}),
+    ),
+    ".avi": (
+        frozenset({"mpeg4", "h264", "msmpeg4v3", "msmpeg4v2"}),
+        frozenset({"mp3", "aac", "ac3", "pcm_s16le"}),
+    ),
+}
+
+_AVAILABLE_ENCODERS = None
+
+
+def _get_available_encoders():
+    """Return a cached set of available ffmpeg encoder names."""
+    global _AVAILABLE_ENCODERS
+    if _AVAILABLE_ENCODERS is not None:
+        return _AVAILABLE_ENCODERS
+    found = set()
+    if _FFMPEG_BIN:
+        try:
+            res = subprocess.run(
+                [_FFMPEG_BIN, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            for line in (res.stdout or "").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] in ("V", "A", "S"):
+                    found.add(parts[1])
+        except Exception:
+            pass
+    _AVAILABLE_ENCODERS = found
+    return found
+
+
+def _select_container_encoding(ext, target_br):
+    """Return (video_args, audio_args, use_vaapi) matching the target container extension, or None."""
+    ext = (ext or ".mp4").lower()
+    encoders = _get_available_encoders()
+
+    if ext in (".mp4", ".m4v", ".mov", ".mkv"):
+        enc = _detect_h264_encoder()
+        if enc == "libopenh264":
+            v_args = ["-c:v", "libopenh264", "-b:v", target_br, "-pix_fmt", "yuv420p"]
+            use_vaapi = False
+        elif enc == "h264_vaapi":
+            v_args = ["-c:v", "h264_vaapi", "-qp", "22"]
+            use_vaapi = True
+        elif enc == "mpeg4":
+            v_args = ["-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p"]
+            use_vaapi = False
+        else:
+            v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"]
+            use_vaapi = False
+        a_args = ["-c:a", "aac", "-b:a", "192k"]
+        return v_args, a_args, use_vaapi
+
+    if ext == ".webm":
+        if "libvpx-vp9" in encoders:
+            v_args = [
+                "-c:v", "libvpx-vp9",
+                "-crf", "32", "-b:v", "0",
+                "-deadline", "realtime", "-cpu-used", "5",
+                "-pix_fmt", "yuv420p",
+            ]
+        elif "libvpx" in encoders:
+            v_args = ["-c:v", "libvpx", "-b:v", target_br, "-pix_fmt", "yuv420p"]
+        else:
+            return None
+        if "libopus" in encoders:
+            a_args = ["-c:a", "libopus", "-b:a", "128k"]
+        elif "libvorbis" in encoders:
+            a_args = ["-c:a", "libvorbis", "-q:a", "5"]
+        else:
+            return None
+        return v_args, a_args, False
+
+    if ext in (".ogv", ".ogg"):
+        if "libtheora" not in encoders:
+            return None
+        v_args = ["-c:v", "libtheora", "-q:v", "7", "-pix_fmt", "yuv420p"]
+        if "libvorbis" in encoders:
+            a_args = ["-c:a", "libvorbis", "-q:a", "5"]
+        elif "libopus" in encoders:
+            a_args = ["-c:a", "libopus", "-b:a", "128k"]
+        else:
+            return None
+        return v_args, a_args, False
+
+    if ext in (".wmv", ".asf"):
+        if "wmv2" in encoders:
+            v_args = ["-c:v", "wmv2", "-b:v", target_br, "-pix_fmt", "yuv420p"]
+        elif "wmv1" in encoders:
+            v_args = ["-c:v", "wmv1", "-b:v", target_br, "-pix_fmt", "yuv420p"]
+        else:
+            return None
+        if "wmav2" in encoders:
+            a_args = ["-c:a", "wmav2", "-b:a", "192k"]
+        elif "wmav1" in encoders:
+            a_args = ["-c:a", "wmav1", "-b:a", "192k"]
+        else:
+            return None
+        return v_args, a_args, False
+
+    if ext == ".avi":
+        if "mpeg4" in encoders:
+            v_args = ["-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p"]
+        else:
+            return None
+        if "libmp3lame" in encoders:
+            a_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
+        else:
+            a_args = ["-c:a", "aac", "-b:a", "192k"]
+        return v_args, a_args, False
+
+    return None
+
+
+def can_encode_extension(ext):
+    """Return True iff Sadeem can faithfully encode into the container matching `ext`."""
+    ext = (ext or "").lower()
+    if not ext:
+        return False
+    return _select_container_encoding(ext, "4M") is not None
+
 
 def _get_stream_codecs(path):
     """Return (video_codec, audio_codec) lowercase names via ffprobe, or ('', '') on failure."""
@@ -151,12 +303,14 @@ def _is_stream_copy_compatible(input_path, out_ext, has_audio, include_audio, vi
     if vid_w > 0 and vid_h > 0 and (vid_w % 2 != 0 or vid_h % 2 != 0):
         return False
     ext = (out_ext or ".mp4").lower()
-    if ext not in (".mp4", ".m4v", ".mov"):
-        return True
-    v_codec, a_codec = _get_stream_codecs(input_path)
-    if v_codec not in _MP4_COMPAT_VIDEO_CODECS:
+    compat = _CONTAINER_STREAM_COPY_CODECS.get(ext)
+    if compat is None:
         return False
-    if has_audio and include_audio and a_codec and a_codec not in _MP4_COMPAT_AUDIO_CODECS:
+    allowed_v, allowed_a = compat
+    v_codec, a_codec = _get_stream_codecs(input_path)
+    if not v_codec or v_codec not in allowed_v:
+        return False
+    if has_audio and include_audio and a_codec and a_codec not in allowed_a:
         return False
     return True
 
@@ -386,10 +540,12 @@ def export_video(
     orig_ext = os.path.splitext(output_path)[1].lower()
     if is_gif:
         ext = ".gif"
-    elif orig_ext in (".mp4", ".m4v", ".mov", ".mkv"):
+    elif not orig_ext:
+        ext = ".mp4"
+    elif can_encode_extension(orig_ext):
         ext = orig_ext
     else:
-        ext = ".mp4"
+        return False, f"Unsupported output container extension '{orig_ext}' (save as .mp4 copy instead)"
     stream_copy_compat = _is_stream_copy_compatible(
         input_path,
         ext,
@@ -446,8 +602,28 @@ def export_video(
     # CASE 2: FULL RE-ENCODE PIPELINE
     # -------------------------------------------------------------------------
     else:
-        encoder = None if is_gif else _detect_h264_encoder()
-        if encoder == "h264_vaapi" and _DETECTED_VAAPI_DEVICE:
+        # Resolution-aware bitrate for fixed-bitrate/container encoders
+        eff_h = 720 if export_resolution == "720p" else (1080 if export_resolution == "1080p" else (src_h or 1080))
+        if eff_h >= 2160:
+            target_br = "18M"
+        elif eff_h >= 1440:
+            target_br = "12M"
+        elif eff_h >= 1080:
+            target_br = "8M"
+        else:
+            target_br = "4M"
+
+        enc_profile = None if is_gif else _select_container_encoding(ext, target_br)
+        if not is_gif and enc_profile is None:
+            if os.path.isfile(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            return False, f"No ffmpeg encoder available for container '{ext}'"
+
+        use_vaapi = bool(enc_profile and enc_profile[2])
+        if use_vaapi and _DETECTED_VAAPI_DEVICE:
             cmd.extend(["-vaapi_device", _DETECTED_VAAPI_DEVICE])
 
         # Input 0: Main Video
@@ -701,7 +877,7 @@ def export_video(
                 f"[g1][gp]paletteuse=dither=bayer:bayer_scale=5[vgif]"
             )
             cur_v_label = "vgif"
-        elif encoder == "h264_vaapi":
+        elif use_vaapi:
             filter_parts.append(f"[{cur_v_label}]format=nv12,hwupload[v_vaapi]")
             cur_v_label = "v_vaapi"
 
@@ -710,34 +886,16 @@ def export_video(
         cmd.extend(["-map", f"[{cur_v_label}]"])
 
         if final_a_label and not is_gif:
-            cmd.extend(["-map", f"[{final_a_label}]", "-c:a", "aac", "-b:a", "192k"])
+            a_args = enc_profile[1] if enc_profile else ["-c:a", "aac", "-b:a", "192k"]
+            cmd.extend(["-map", f"[{final_a_label}]"] + list(a_args))
         else:
             cmd.append("-an")
 
         if is_gif:
             pass  # gif muxer
         else:
-            # Resolution-aware bitrate for fixed-bitrate/VAAPI encoders so 1080p60/4K stays crisp
-            eff_h = 720 if export_resolution == "720p" else (1080 if export_resolution == "1080p" else (src_h or 1080))
-            if eff_h >= 2160:
-                target_br = "18M"
-            elif eff_h >= 1440:
-                target_br = "12M"
-            elif eff_h >= 1080:
-                target_br = "8M"
-            else:
-                target_br = "4M"
-
-            if encoder == "libopenh264":
-                enc_args = ["-c:v", "libopenh264", "-b:v", target_br, "-pix_fmt", "yuv420p"]
-            elif encoder == "h264_vaapi":
-                enc_args = ["-c:v", "h264_vaapi", "-qp", "22"]
-            elif encoder == "mpeg4":
-                enc_args = ["-c:v", "mpeg4", "-q:v", "4"]
-            else:
-                enc_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"]
-
-            cmd.extend(enc_args)
+            v_args = enc_profile[0]
+            cmd.extend(v_args)
             if use_faststart:
                 cmd.extend(["-movflags", "+faststart"])
 

@@ -2248,6 +2248,102 @@ class TestPhaseB1WaveformExtraction(unittest.TestCase):
                 view._close_view()
 
 
+class TestPhaseB2ContainerOverwrite(unittest.TestCase):
+    def _ffprobe_format_and_codecs(self, path):
+        import subprocess as _sp
+        ffprobe_bin = shutil.which("ffprobe")
+        fmt = _sp.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=format_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip().lower()
+        vc = _sp.run(
+            [ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip().lower()
+        ac = _sp.run(
+            [ffprobe_bin, "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=codec_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip().lower()
+        return fmt, vc, ac
+
+    def test_overwrite_matches_container_for_webm_ogv_wmv_and_preserves_original_on_failure(self):
+        import hashlib
+        import subprocess as _sp
+        import tempfile as _tf
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        cases = [
+            (".webm", ["-c:v", "libvpx", "-b:v", "500k", "-c:a", "libopus"], "webm", ("vp9", "vp8"), ("opus", "vorbis")),
+            (".ogv", ["-c:v", "libtheora", "-q:v", "5", "-c:a", "libvorbis"], "ogg", ("theora",), ("vorbis", "opus")),
+            (".wmv", ["-c:v", "wmv2", "-b:v", "500k", "-c:a", "wmav2"], "asf", ("wmv2", "wmv1"), ("wmav2", "wmav1")),
+        ]
+
+        with _tf.TemporaryDirectory() as td:
+            for ext, init_args, expected_fmt, expected_vcs, expected_acs in cases:
+                vid = os.path.join(td, f"sample{ext}")
+                _sp.run(
+                    [
+                        ffmpeg_bin, "-y", "-v", "error",
+                        "-f", "lavfi", "-i", "testsrc=duration=1.0:size=160x120:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
+                        *init_args, vid,
+                    ],
+                    check=True,
+                )
+                # Force re-encode path via speed=1.25 while overwriting original file in place
+                ok, err = video_editor_engine.export_video(
+                    input_path=vid,
+                    output_path=vid,
+                    kept_segments=[(0.0, 1.0, 1.25)],
+                )
+                self.assertTrue(ok, f"Export failed for {ext}: {err}")
+                fmt, vc, ac = self._ffprobe_format_and_codecs(vid)
+                self.assertIn(expected_fmt, fmt, f"{ext} container mismatch: got {fmt}")
+                self.assertIn(vc, expected_vcs, f"{ext} video codec mismatch: got {vc}")
+                self.assertIn(ac, expected_acs, f"{ext} audio codec mismatch: got {ac}")
+
+            # Failure safety 1: unsupported extension must fail without touching original
+            unsupported = os.path.join(td, "keepme.xyz")
+            sentinel = b"ORIGINAL_VIDEO_BYTES_MUST_NOT_BE_CORRUPTED"
+            with open(unsupported, "wb") as fp:
+                fp.write(sentinel)
+            ok, err = video_editor_engine.export_video(
+                input_path=os.path.join(td, "sample.webm"),
+                output_path=unsupported,
+                kept_segments=[(0.0, 0.8, 1.0)],
+            )
+            self.assertFalse(ok)
+            self.assertIn("Unsupported", err or "")
+            with open(unsupported, "rb") as fp:
+                self.assertEqual(fp.read(), sentinel)
+
+            # Failure safety 2: ffmpeg failure mid-export must leave existing target untouched & clean temp files
+            target = os.path.join(td, "sample.webm")
+            before_hash = hashlib.sha256(open(target, "rb").read()).hexdigest()
+            corrupt_in = os.path.join(td, "corrupt.webm")
+            with open(corrupt_in, "wb") as fp:
+                fp.write(b"corrupted-stream-data")
+            ok, err = video_editor_engine.export_video(
+                input_path=corrupt_in,
+                output_path=target,
+                kept_segments=[(0.0, 1.0, 1.25)],
+            )
+            self.assertFalse(ok)
+            after_hash = hashlib.sha256(open(target, "rb").read()).hexdigest()
+            self.assertEqual(before_hash, after_hash, "Original file was modified after failed export!")
+            leftover = [f for f in os.listdir(td) if f.startswith(".sadeem_export_")]
+            self.assertEqual(leftover, [], f"Leftover temp export files found: {leftover}")
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.flush()
